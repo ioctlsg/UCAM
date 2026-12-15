@@ -317,3 +317,82 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
          job_id),
     )
     log.info("hik %s job %s %s over %d targets", job["mode"], job_id, status, done)
+
+
+# assets Nmap data suggests are cameras worth a credentialed look:
+# Hikvision MAC vendor, an ISAPI/HTTP banner naming Hikvision, or the classic
+# RTSP + web/SDK-port combination.
+CANDIDATE_WHERE = """
+    alive AND ip <<= %s::cidr AND (
+        vendor ILIKE '%%hik%%'
+        OR EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
+                   AND p.product ILIKE '%%hikvision%%')
+        OR (EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id AND p.port = 554)
+            AND EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
+                        AND p.port IN (80, 443, 8000)))
+    )
+"""
+
+
+@app.task(name="app.tasks.hik_enrich")
+def hik_enrich(job_id: int, camera_user: str, camera_password: str) -> None:
+    """Read-only enrichment: pull model/firmware/serial for camera candidates.
+
+    No syslog gate applies — this mode never writes to a device, it only reads
+    its identity. Targets are the assets Nmap already flagged as camera-like.
+    """
+
+    from .hik_isapi import HikError, enrich_address
+
+    job = query(
+        "SELECT id, subnet::text AS subnet, mode, status FROM hik_apply_jobs WHERE id = %s",
+        (job_id,),
+        one=True,
+    )
+    if job is None or job["status"] != "pending" or job["mode"] != "deviceinfo":
+        return
+    execute("UPDATE hik_apply_jobs SET status = 'running', started_at = now() WHERE id = %s", (job_id,))
+
+    targets = query(f"SELECT host(ip) AS ip FROM ip_assets WHERE {CANDIDATE_WHERE} ORDER BY ip", (job["subnet"],))
+    done = enriched = auth_failed = failed = 0
+    for t in targets:
+        ip = t["ip"]
+        try:
+            res = enrich_address(ip, camera_user, camera_password)
+        except HikError as e:
+            res = {"ip": ip, "status": e.kind, "detail": str(e), "fields": {}, "model": None}
+        except Exception as e:
+            res = {"ip": ip, "status": "Failed", "detail": str(e)[:500], "fields": {}, "model": None}
+
+        done += 1
+        if res["status"] == "Enriched":
+            enriched += 1
+            cols, vals = [], []
+            for col, val in res["fields"].items():
+                cols.append(f"{col} = %s")
+                vals.append(val)
+            cols.append("device_checked_at = now()")
+            vals.append(ip)
+            execute(f"UPDATE ip_assets SET {', '.join(cols)} WHERE ip = %s::inet", vals)
+        elif res["status"] == "AuthenticationFailed":
+            auth_failed += 1
+        else:
+            failed += 1
+        try:
+            execute(
+                "INSERT INTO hik_camera_results (job_id, ip, model, status, detail)"
+                " VALUES (%s, %s::inet, %s, %s, %s)"
+                " ON CONFLICT (job_id, ip) DO UPDATE SET status = EXCLUDED.status,"
+                " detail = EXCLUDED.detail, checked_at = now()",
+                (job_id, ip, res["model"], res["status"], res["detail"][:2000]),
+            )
+            execute("UPDATE hik_apply_jobs SET done = %s WHERE id = %s", (done, job_id))
+        except Exception:
+            log.exception("failed to persist enrichment result for %s", ip)
+
+    execute(
+        "UPDATE hik_apply_jobs SET status = 'completed', done = %s, configured = %s,"
+        " failed = %s, auth_failed = %s, finished_at = now() WHERE id = %s",
+        (done, enriched, failed, auth_failed, job_id),
+    )
+    log.info("enrich job %s completed over %d candidates (%d enriched)", job_id, done, enriched)

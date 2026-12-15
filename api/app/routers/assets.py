@@ -20,9 +20,22 @@ SORTABLE = {
     "os": "lower(a.os_guess)",
 }
 
-SELECT_ASSETS = """
+# Per-asset boolean: does the Nmap data suggest a camera worth credentialed enrichment?
+CANDIDATE_EXPR = """(
+    position('hik' in lower(coalesce(a.vendor, ''))) > 0
+    OR EXISTS (SELECT 1 FROM asset_ports c1 WHERE c1.asset_id = a.id
+               AND position('hikvision' in lower(coalesce(c1.product, ''))) > 0)
+    OR (EXISTS (SELECT 1 FROM asset_ports c2 WHERE c2.asset_id = a.id AND c2.port = 554)
+        AND EXISTS (SELECT 1 FROM asset_ports c3 WHERE c3.asset_id = a.id
+                    AND c3.port IN (80, 443, 8000)))
+)"""
+
+SELECT_ASSETS = f"""
 SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.alive, a.syslog_status, a.syslog_server, a.first_seen, a.last_seen,
+       a.device_model, a.firmware_version, a.firmware_release_date, a.serial_number,
+       a.hardware_version, a.device_type, a.device_checked_at,
+       {CANDIDATE_EXPR} AS hik_candidate,
        COALESCE(
            string_agg(
                CASE WHEN p.service IS NULL THEN p.port || '/' || p.protocol
@@ -99,6 +112,8 @@ def list_subnets(
                count(*) AS total,
                count(*) FILTER (WHERE a.alive) AS alive,
                count(*) FILTER (WHERE a.syslog_status = 'configured') AS syslog_configured,
+               count(*) FILTER (WHERE {CANDIDATE_EXPR}) AS camera_candidates,
+               count(*) FILTER (WHERE a.device_checked_at IS NOT NULL) AS cameras_enriched,
                min(a.first_seen) AS first_seen,
                max(a.last_seen) AS last_seen
         FROM ip_assets a
@@ -154,7 +169,7 @@ def export_assets(
     rows = query(f"{SELECT_ASSETS} {where} GROUP BY a.id ORDER BY a.ip::inet", params)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "syslog_status", "syslog_server", "services", "first_seen", "last_seen"])
+    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "services", "first_seen", "last_seen"])
     for a in rows:
         writer.writerow(
             [
@@ -164,6 +179,12 @@ def export_assets(
                 a["hostname"] or "",
                 a["os_guess"] or "",
                 "yes" if a["alive"] else "no",
+                a["device_model"] or "",
+                a["firmware_version"] or "",
+                a["firmware_release_date"] or "",
+                a["serial_number"] or "",
+                a["hardware_version"] or "",
+                a["device_type"] or "",
                 a["syslog_status"] or "",
                 a["syslog_server"] or "",
                 a["services"] or "",
@@ -183,7 +204,9 @@ def export_assets(
 @router.get("/{asset_id}")
 def get_asset(asset_id: int, principal: dict = Depends(require_scope("read"))):
     asset = query(
-        "SELECT id, host(ip) AS ip, mac, vendor, hostname, os_guess, alive, first_seen, last_seen, last_job_id"
+        "SELECT id, host(ip) AS ip, mac, vendor, hostname, os_guess, alive, first_seen, last_seen, last_job_id,"
+        " device_model, firmware_version, firmware_release_date, serial_number, hardware_version,"
+        " device_type, device_checked_at, syslog_status, syslog_server"
         " FROM ip_assets WHERE id = %s",
         (asset_id,),
         one=True,

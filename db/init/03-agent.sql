@@ -5,10 +5,11 @@
 CREATE OR REPLACE VIEW v_assets AS
 SELECT host(a.ip) AS ip_address, a.mac AS mac_address, a.vendor AS hardware_vendor,
        a.hostname, a.os_guess AS os_fingerprint, a.alive AS is_alive,
+       a.device_model AS camera_model, a.firmware_version, a.serial_number,
        a.syslog_status, a.syslog_server,
        a.first_seen AS first_observed_at, a.last_seen AS last_observed_at
 FROM ip_assets a;
-COMMENT ON VIEW v_assets IS 'Network asset inventory: one row per known IPv4 address with lifecycle timestamps and Hikvision syslog state.';
+COMMENT ON VIEW v_assets IS 'Network asset inventory: one row per known IPv4 address with lifecycle timestamps, optional ISAPI-enriched camera identity (model/firmware/serial) and Hikvision syslog state.';
 
 CREATE OR REPLACE VIEW v_subnets AS
 SELECT concat(split_part(host(a.ip),'.',1),'.',split_part(host(a.ip),'.',2),'.',split_part(host(a.ip),'.',3),'.0/24') AS subnet,

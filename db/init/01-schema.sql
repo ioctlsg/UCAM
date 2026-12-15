@@ -60,7 +60,15 @@ CREATE TABLE IF NOT EXISTS ip_assets (
     last_job_id      BIGINT,
     syslog_status    TEXT CHECK (syslog_status IN ('configured','would_change','needs_review','failed','not_hikvision')),
     syslog_server    TEXT,
-    syslog_checked_at TIMESTAMPTZ
+    syslog_checked_at TIMESTAMPTZ,
+    -- Optional credentialed ISAPI enrichment (read-only deviceInfo pull)
+    device_model     TEXT,
+    firmware_version TEXT,
+    firmware_release_date TEXT,
+    serial_number    TEXT,
+    hardware_version TEXT,
+    device_type      TEXT,
+    device_checked_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS ip_assets_last_seen_idx ON ip_assets (last_seen DESC);
 COMMENT ON TABLE ip_assets IS 'One row per IPv4 address ever observed: the authoritative network inventory.';
@@ -68,6 +76,10 @@ COMMENT ON COLUMN ip_assets.alive IS 'Seen during the most recent reliable sweep
 COMMENT ON COLUMN ip_assets.os_guess IS 'Nmap -O TCP/IP fingerprint, accuracy-gated; not a proven OS.';
 COMMENT ON COLUMN ip_assets.syslog_status IS 'Hikvision syslog state after the last audit/apply job: configured|would_change|needs_review|failed|not_hikvision; NULL = never checked.';
 COMMENT ON COLUMN ip_assets.syslog_server IS 'Syslog receiver the camera was last confirmed (or attempted) to send to, as host:port.';
+COMMENT ON COLUMN ip_assets.device_model IS 'Exact camera model from credentialed ISAPI deviceInfo (e.g. DS-2CD2132F-IS); NULL = never enriched.';
+COMMENT ON COLUMN ip_assets.firmware_version IS 'Firmware version from ISAPI deviceInfo, e.g. V5.7.10 build 250417; firmware currency audits start here.';
+COMMENT ON COLUMN ip_assets.serial_number IS 'Serial number from ISAPI deviceInfo; for warranty/asset-register reconciliation.';
+COMMENT ON COLUMN ip_assets.device_checked_at IS 'When the credentialed read-only deviceInfo enrichment last succeeded.';
 
 -- Open ports / services per asset.
 CREATE TABLE IF NOT EXISTS asset_ports (

@@ -25,9 +25,9 @@ COMMENT ON COLUMN syslog_endpoints.verified_at IS 'Verification timestamp; re-ve
 -- One audit or apply run against a single /24, using one credential set.
 CREATE TABLE IF NOT EXISTS hik_apply_jobs (
     id           BIGSERIAL PRIMARY KEY,
-    endpoint_id  BIGINT NOT NULL REFERENCES syslog_endpoints(id),
+    endpoint_id  BIGINT REFERENCES syslog_endpoints(id),
     subnet       CIDR NOT NULL,
-    mode         TEXT NOT NULL CHECK (mode IN ('audit','apply')),
+    mode         TEXT NOT NULL CHECK (mode IN ('audit','apply','deviceinfo')),
     status       TEXT NOT NULL DEFAULT 'pending'
                  CHECK (status IN ('pending','running','completed','aborted','failed')),
     total        INT NOT NULL DEFAULT 0,
@@ -42,8 +42,8 @@ CREATE TABLE IF NOT EXISTS hik_apply_jobs (
     started_at   TIMESTAMPTZ,
     finished_at  TIMESTAMPTZ
 );
-COMMENT ON TABLE hik_apply_jobs IS 'A Hikvision ISAPI audit (read-only) or apply (writes syslog settings) run over the alive assets of one /24.';
-COMMENT ON COLUMN hik_apply_jobs.mode IS 'audit = read-only assessment; apply = write syslog settings with read-back verification. Apply requires a verified endpoint plus typed operator confirmation.';
+COMMENT ON TABLE hik_apply_jobs IS 'A Hikvision ISAPI run over the alive assets of one /24: audit (read-only syslog assessment), apply (writes syslog settings) or deviceinfo (read-only enrichment: model/firmware/serial).';
+COMMENT ON COLUMN hik_apply_jobs.mode IS 'audit = read-only syslog assessment; apply = write syslog settings with read-back verification (requires a verified endpoint plus typed operator confirmation); deviceinfo = read-only enrichment pull (model/firmware/serial), no syslog gate needed.';
 COMMENT ON COLUMN hik_apply_jobs.status IS 'aborted = a WriteNeedsReview outcome stopped the run before completion; inspect that camera before rerunning.';
 
 -- Per-camera result rows; before_xml enables rollback by PUT-ing it back.

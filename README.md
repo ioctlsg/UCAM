@@ -56,15 +56,23 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
 ## The workflow UCAM adds
 
 ```
- 1. SCAN        Nmap finds your assets, including cameras, per /24.
- 2. PROVE       Configure the syslog receiver (e.g. Kiwi at 172.20.47.29:1468 TCP) and run
+ 1. SCAN        Nmap finds your assets, including cameras, per /24. Assets that look like
+                Hikvision cameras (Hikvision MAC vendor, a `hikvision http server` banner,
+                or RTSP + web/SDK ports) are highlighted as candidates: "Hikvision?"
+ 2. ENRICH      Optional, needs no syslog verification (it only reads): give the camera
+                username/password once per subnet run and UCAM pulls each candidate's exact
+                model, firmware version, hardware version and serial over ISAPI. The row goes
+                from "Hikvision?" to "DS-2CD2132F-IS · fw V5.7.10", serial included for your
+                asset register. Wrong credentials simply report AuthenticationFailed.
+ 3. PROVE       Configure the syslog receiver (e.g. Kiwi at 172.20.47.29:1468 TCP) and run
                 a test. UCAM sends a message carrying a one-time token. The token is NOT
                 shown in the UI — you read it back from the receiver to unlock the gate.
- 3. APPLY       Only now do "Audit subnet" / "Apply to subnet" buttons appear. A run walks
+ 4. APPLY       Only now do "Audit subnet" / "Apply to subnet" buttons appear. A run walks
                 the alive assets of a /24, recognizes Hikvision cameras over ISAPI, and
                 (in apply mode) sets their syslog server with read-back verification.
- 4. TRACK       Every asset gets a syslog badge (configured / needs change / failed / not a
-                Hik camera) in the inventory, subnet rollups, filters, and CSV export.
+ 5. TRACK       Every asset carries its syslog badge (configured / needs change / failed / not
+                a Hik camera) plus enriched camera identity in the inventory, subnet rollups,
+                filters, and CSV export.
 ```
 
 The gate is enforced **server-side** (HTTP 423), not just in the UI: changing the receiver or
@@ -161,7 +169,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | GET/PUT | `/api/syslog/endpoint` | Read / replace receiver (replacing re-locks the gate) |
 | POST | `/api/syslog/endpoint/test` | Send tokened TCP test message |
 | POST | `/api/syslog/endpoint/confirm` | `{"token": "…"}` — unlock with the token seen on the receiver |
-| POST | `/api/syslog/jobs` | `{"subnet", "mode": "audit|apply", "confirm": "APPLY", "camera_username", "camera_password"}` — 423 unless verified |
+| POST | `/api/syslog/jobs` | `{"subnet", "mode": "audit|apply|deviceinfo", "confirm": "APPLY", "camera_username", "camera_password"}` — audit/apply return 423 unless verified; `deviceinfo` is the read-only enrichment (model/firmware/serial) and needs no verification |
 | GET | `/api/syslog/jobs[/{id}]` | Run history / per-camera results |
 | POST/GET/DELETE | `/api/tokens[/{id}]` | Mint (shown once) / list / revoke scoped API tokens |
 

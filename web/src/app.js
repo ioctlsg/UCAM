@@ -136,6 +136,7 @@ async function refreshSubnets() {
         <td class="mono strong">${s.subnet}</td>
         <td>${s.alive} / ${s.total}</td>
         <td>${s.total}</td>
+        <td>${cameraCell(s)}</td>
         <td>${s.syslog_configured ? `<span class="badge ok">${s.syslog_configured} configured</span>` : '<span class="badge na">—</span>'}</td>
         <td class="small">${fmtTime(s.last_seen)}</td>
         <td class="rowactions">
@@ -184,6 +185,7 @@ async function refreshAssets() {
         <td>${a.hostname || ""}</td>
         <td class="mono small">${a.services || ""}</td>
         <td>${a.os_guess || ""}</td>
+        <td>${cameraCellAsset(a)}</td>
         <td>${badge(a.alive, "up", "down")}</td>
         <td>${syslogBadge(a.syslog_status, a.syslog_server)}</td>
         <td class="small">${fmtTime(a.last_seen)}</td>
@@ -383,6 +385,29 @@ function syslogBadge(status, server) {
   return `<span class="badge ${cls}" title="${server || ""}">${status.replace(/_/g, " ")}</span>`;
 }
 
+/* Camera columns: Nmap flags candidates; enrichment (read-only ISAPI) fills identity. */
+function cameraCell(s) {
+  const cand = s.camera_candidates || 0, done = s.cameras_enriched || 0;
+  if (!cand && !done) return '<span class="badge na">—</span>';
+  const parts = [];
+  if (done) parts.push(`<span class="badge ok" title="camera identity (model/firmware/serial) pulled via ISAPI">${done} enriched</span>`);
+  if (cand > done)
+    parts.push(
+      `<span class="badge run" title="Nmap suggests ${cand} camera(s) here (Hikvision vendor, ISAPI banner, or RTSP+web ports). Provide camera credentials once and UCAM reads model, firmware version and serial over ISAPI — read-only, nothing is written to the cameras.">` +
+      `${cand - done} candidate${cand - done > 1 ? "s" : ""}</span>` +
+      `<button class="ghost hik-btn" data-mode="deviceinfo">Enrich ⌕</button>`
+    );
+  return parts.join(" ");
+}
+
+function cameraCellAsset(a) {
+  if (a.device_model)
+    return `<span class="small"><span class="strong">${a.device_model}</span>${a.firmware_version ? " · fw " + a.firmware_version : ""}</span>`;
+  if (a.hik_candidate)
+    return '<span class="badge run" title="Likely Hikvision (vendor / banner / RTSP+web ports). Run Enrich from the subnet view with camera credentials to pull the exact model, firmware and serial — read only.">Hikvision?</span>';
+  return "";
+}
+
 async function refreshGate() {
   try {
     const d = await api("/syslog/endpoint");
@@ -473,7 +498,7 @@ async function refreshHikJobs() {
 }
 
 function hikStatusBadge(s) {
-  const cls = { completed: "ok", running: "run", pending: "run", aborted: "run", failed: "off" }[s] || "";
+  const cls = { completed: "ok", running: "run", pending: "run", aborted: "run", failed: "off", Enriched: "ok" }[s] || "";
   return `<span class="badge ${cls}">${s}</span>`;
 }
 
@@ -537,11 +562,18 @@ $("#sl-confirm").addEventListener("click", async () => {
 let hikCtx = null;
 function openHikModal(subnet, mode) {
   hikCtx = { subnet, mode };
-  $("#hik-modal-title").textContent = (mode === "apply" ? "Apply syslog to " : "Audit syslog on ") + subnet;
-  $("#hik-modal-sub").textContent =
-    mode === "apply"
-      ? `Every alive address in ${subnet} is probed; recognized Hikvision cameras are pointed at the verified syslog receiver with read-back verification. This WRITES camera settings.`
-      : `Read-only: ${subnet}'s alive addresses are probed, nothing is written to the cameras.`;
+  const titles = {
+    apply: "Apply syslog to " + subnet,
+    audit: "Audit syslog on " + subnet,
+    deviceinfo: "Enrich camera details — " + subnet,
+  };
+  $("#hik-modal-title").textContent = titles[mode];
+  const subs = {
+    apply: `Every alive address in ${subnet} is probed; recognized Hikvision cameras are pointed at the verified syslog receiver with read-back verification. This WRITES camera settings.`,
+    audit: `Read-only: ${subnet}'s alive addresses are probed, nothing is written to the cameras.`,
+    deviceinfo: `Read-only: camera candidates in ${subnet} (found by Nmap: Hikvision vendor, ISAPI banner or RTSP+web ports) get their exact model, firmware version, hardware version and serial pulled over ISAPI. Nothing is written to the cameras, and no syslog verification is needed.`,
+  };
+  $("#hik-modal-sub").textContent = subs[mode];
   $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");
   $("#hik-user").value = "";
   $("#hik-pass").value = "";

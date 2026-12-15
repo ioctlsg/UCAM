@@ -37,6 +37,48 @@ class HikError(Exception):
         self.abort = abort
 
 
+ENRICHED = "Enriched"
+
+# deviceInfo fields worth persisting into the inventory
+DEVICE_FIELDS = {
+    "model": "device_model",
+    "firmwareVersion": "firmware_version",
+    "firmwareReleasedDate": "firmware_release_date",
+    "serialNumber": "serial_number",
+    "hardwareVersion": "hardware_version",
+    "deviceType": "device_type",
+}
+
+
+def enrich_address(ip: str, username: str, password: str,
+                   scheme: str = "http", web_port: int = 80) -> dict:
+    """Read-only enrichment: pull the full deviceInfo identity of a camera.
+
+    Works for ANY ISAPI device (Hikvision, HiWatch, some Uniview-rebranded units),
+    not only the DS-2 models the syslog writer accepts — knowing the firmware of a
+    non-DS-2 camera is still valuable inventory data. No writes are ever issued.
+    """
+    out = {"ip": ip, "status": FAILED, "detail": "", "fields": {}, "model": None}
+    client = HikClient(ip, scheme, web_port, username, password)
+    device = client.get_xml("ISAPI/System/deviceInfo")
+    if _ln(device) != "DeviceInfo":
+        out["detail"] = "unexpected deviceInfo response"
+        return out
+    fields = {}
+    for src, dst in DEVICE_FIELDS.items():
+        val = _value(device, src)
+        if val:
+            fields[dst] = val[:120]
+    out["model"] = fields.get("device_model")
+    if not fields:
+        out["detail"] = "deviceInfo contained no recognizable fields"
+        return out
+    out["fields"] = fields
+    out["status"] = ENRICHED
+    out["detail"] = f"{fields.get('device_model', '?')} fw {fields.get('firmware_version', '?')}"
+    return out
+
+
 def _ln(el) -> str:
     return el.tag.split("}")[-1]
 

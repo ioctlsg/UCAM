@@ -88,18 +88,50 @@ def main():
 
     # seed the inventory with the mock cameras as alive assets
     # (first clear stale rows from earlier runs on this docker subnet)
-    values = ",".join(f"('{ip}', TRUE)" for ip in cams.values())
     psql(
         "DELETE FROM ip_assets WHERE ip <<= '172.20.0.0/24';"
-        "INSERT INTO ip_assets (ip, alive) VALUES " + values +
-        " ON CONFLICT (ip) DO UPDATE SET alive = TRUE, syslog_status = NULL, syslog_server = NULL;"
+        "INSERT INTO ip_assets (ip, alive, vendor) VALUES "
+        f"('{cams['cam1']}', TRUE, 'Hangzhou Hikvision Technology'),"
+        f"('{cams['cam2']}', TRUE, 'Hangzhou Hikvision Technology'),"
+        f"('{cams['noauth']}', TRUE, 'Hangzhou Hikvision Technology'),"
+        f"('{cams['axis']}', TRUE, 'AXIS Communications')"
+        " ON CONFLICT (ip) DO UPDATE SET alive = TRUE, vendor = EXCLUDED.vendor,"
+        " syslog_status = NULL, syslog_server = NULL, device_model = NULL,"
+        " firmware_version = NULL, serial_number = NULL, device_checked_at = NULL;"
     )
+
+    # --- enrichment: read-only ISAPI identity pull, works with NO syslog gate ---
+    _, job = api("POST", "/syslog/jobs", tok,
+                 json={"subnet": subnet, "mode": "deviceinfo",
+                       "camera_username": "admin", "camera_password": "whatever"})
+    job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
+                                 and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
+    check("enrich job runs without syslog verification", job and job["status"] == "completed", json.dumps(job))
+    check("enrich targeted only camera candidates (3, not the Axis)", job and job["total"] == 3, str(job and job["total"]))
+    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("hik cams enriched", st.get(cams["cam1"]) == "Enriched" and st.get(cams["cam2"]) == "Enriched", json.dumps(st))
+    check("auth-fail cam cannot be enriched", st.get(cams["noauth"]) == "AuthenticationFailed")
+    _, page = api("GET", f"/assets?subnet={subnet}", tok)
+    by_ip = {a["ip"]: a for a in page["items"]}
+    check("asset carries ISAPI identity",
+          by_ip[cams["cam1"]]["device_model"] == "DS-2CD2132F-IS"
+          and by_ip[cams["cam1"]]["firmware_version"] == "V5.7.0"
+          and by_ip[cams["cam1"]]["serial_number"] == "MOCK-0001",
+          json.dumps({k: by_ip[k]["device_model"] for k in by_ip}))
+    check("nmap-only assets flagged as candidates", by_ip[cams["cam1"]]["hik_candidate"] is True)
+    check("axis not a candidate (no hik signals in nmap data)", by_ip[cams["axis"]]["hik_candidate"] is False)
+    _, snets = api("GET", "/assets/subnets", tok)
+    sn = next(s for s in snets["items"] if s["subnet"] == subnet)
+    check("subnet rollup counts candidates/enriched", sn["camera_candidates"] == 3 and sn["cameras_enriched"] == 2, json.dumps(sn))
+    r = requests.get(BASE + "/assets/export", headers={"Authorization": "Bearer " + tok}, timeout=30)
+    check("CSV export carries firmware columns", "firmware_version" in r.text and "V5.7.0" in r.text)
 
     # --- gate: nothing works before an endpoint exists / is verified ---
     _, ep = api("PUT", "/syslog/endpoint", tok, json={"host": syslog_ip, "port": 1468})
     check("endpoint created unverified", ep["endpoint"]["status"] == "unverified")
     code, _ = api("POST", "/syslog/jobs", tok, expect=(423,),
-                  json={"subnet": subnet, "mode": "audit"})
+                  json={"subnet": subnet, "mode": "audit", "camera_username": "admin", "camera_password": "x"})
     check("audit rejected while gate locked (423)", code == 423)
 
     # --- test sends a tokened message to the mock receiver ---
@@ -130,7 +162,7 @@ def main():
 
     # --- audit: read-only classification ---
     _, job = api("POST", "/syslog/jobs", tok,
-                 json={"subnet": subnet, "mode": "audit"})
+                 json={"subnet": subnet, "mode": "audit", "camera_username": "admin", "camera_password": "whatever"})
     job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
                                  and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
     check("audit job completed", job and job["status"] == "completed")
@@ -169,7 +201,7 @@ def main():
     check("CSV export carries syslog columns", "syslog_status" in r.text and "configured" in r.text)
 
     # --- re-audit shows AlreadyConfigured, and the mock received nothing more ---
-    _, job = api("POST", "/syslog/jobs", tok, json={"subnet": subnet, "mode": "audit"})
+    _, job = api("POST", "/syslog/jobs", tok, json={"subnet": subnet, "mode": "audit", "camera_username": "admin", "camera_password": "whatever"})
     job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
                                  and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
     _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)

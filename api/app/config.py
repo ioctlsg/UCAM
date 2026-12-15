@@ -14,6 +14,7 @@ class Settings:
     SCAN_TASK_NAME: str = "app.tasks.scan_subnet"
     SYSLOG_TEST_TASK_NAME: str = "app.tasks.syslog_test"
     HIK_RUN_TASK_NAME: str = "app.tasks.hik_run"
+    HIK_ENRICH_TASK_NAME: str = "app.tasks.hik_enrich"
     # A syslog verification older than this re-locks the gate
     SYSLOG_VERIFY_TTL_HOURS: int = int(os.environ.get("SYSLOG_VERIFY_TTL_HOURS", "168"))
 

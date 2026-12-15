@@ -13,6 +13,19 @@ from ..deps import audit, get_principal, require_scope
 
 router = APIRouter(prefix="/syslog", tags=["syslog"])
 
+# Mirror of the worker's camera-candidate heuristic (kept in sync deliberately:
+# the API needs the count for job.total before the worker picks the job up).
+CANDIDATE_WHERE = """
+    alive AND ip <<= %s::cidr AND (
+        vendor ILIKE '%%hik%%'
+        OR EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
+                   AND p.product ILIKE '%%hikvision%%')
+        OR (EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id AND p.port = 554)
+            AND EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
+                        AND p.port IN (80, 443, 8000)))
+    )
+"""
+
 
 def _client() -> Celery:
     return Celery("ucam-client", broker=settings.REDIS_URL)
@@ -158,9 +171,8 @@ SUBNET_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}/(\d{1,2})$")
 
 @router.post("/jobs")
 def create_job(body: JobBody, principal: dict = Depends(require_scope("syslog_apply"))):
-    ep = _require_verified()  # the gate: nothing touches a camera before a verified test
-    if body.mode not in ("audit", "apply"):
-        raise HTTPException(status_code=422, detail="mode must be 'audit' or 'apply'")
+    if body.mode not in ("audit", "apply", "deviceinfo"):
+        raise HTTPException(status_code=422, detail="mode must be 'audit', 'apply' or 'deviceinfo'")
     if not SUBNET_RE.match(body.subnet.strip()):
         raise HTTPException(status_code=422, detail="subnet must be an IPv4 CIDR, e.g. 192.168.5.0/24")
     try:
@@ -169,11 +181,37 @@ def create_job(body: JobBody, principal: dict = Depends(require_scope("syslog_ap
         raise HTTPException(status_code=422, detail=f"'{body.subnet}' is not a valid CIDR")
     if net.version != 4 or net.prefixlen > 24 or net.prefixlen < 16:
         raise HTTPException(status_code=422, detail="Subnet must be between /16 and /24")
-    if body.mode == "apply":
-        if (body.confirm or "") != "APPLY":
-            raise HTTPException(status_code=422, detail="Apply requires confirm == 'APPLY'")
-        if not body.camera_username:
-            raise HTTPException(status_code=422, detail="camera_username and camera_password are required for apply")
+    if not body.camera_username:
+        raise HTTPException(status_code=422, detail="camera_username and camera_password are required")
+    if body.mode == "apply" and (body.confirm or "") != "APPLY":
+        raise HTTPException(status_code=422, detail="Apply requires confirm == 'APPLY'")
+
+    if body.mode == "deviceinfo":
+        # read-only identity pull: no syslog gate (nothing can be written to a device),
+        # but camera credentials are still required and still never stored.
+        n_cand = query(
+            "SELECT count(*) AS n FROM ip_assets WHERE " + CANDIDATE_WHERE,
+            (str(net),),
+            one=True,
+        )["n"]
+        job_id = execute(
+            "INSERT INTO hik_apply_jobs (subnet, mode, total, created_by, started_at)"
+            " VALUES (%s, 'deviceinfo', %s, %s, now()) RETURNING id",
+            (str(net), n_cand, principal.get("id")),
+            returning="id",
+        )
+        audit(principal["actor"], "hik.deviceinfo", str(net), f"{n_cand} camera candidates")
+        _client().send_task(
+            settings.HIK_ENRICH_TASK_NAME, args=[job_id, body.camera_username, body.camera_password]
+        )
+        return query(
+            "SELECT id, subnet::text AS subnet, mode, status, total, done, configured, would_change,"
+            " failed, auth_failed FROM hik_apply_jobs WHERE id = %s",
+            (job_id,),
+            one=True,
+        )
+
+    ep = _require_verified()  # the gate: nothing touches a camera before a verified test
 
     alive = query("SELECT count(*) AS n FROM ip_assets WHERE alive AND ip <<= %s::cidr", (str(net),), one=True)["n"]
     job_id = execute(
