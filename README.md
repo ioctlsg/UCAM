@@ -8,6 +8,31 @@ inventory, CSV export) and adds the workflow from
 receiver — but only after the receiver has been *proven*, and driven straight from the
 discovered inventory instead of hand-typed IP lists.
 
+## Positioning: supplements vendor tools, does not replace them
+
+UCAM is **not a replacement for native vendor CCTV management tools** (Hikvision SADP Tool /
+iVMS-4200 / HikCentral, Uniview EZTools, etc.). Those remain the right tool for firmware
+upgrades, video/stream configuration, password resets, device discovery on L2, and anything
+outside UCAM's narrow scope.
+
+UCAM **supplements** them where vendor tools are weak — fleet-scale, cross-subnet, repeatable
+jobs driven from an IP inventory rather than a vendor's own discovery:
+
+- **Mass syslog configuration** — point every Hikvision camera across many subnets at a syslog
+  receiver in one audited, verified run, instead of clicking through each camera's web UI.
+- **Audit each camera's exposed ports** — the Nmap inventory records what every asset (cameras
+  included) has listening: 80/443 web, RTSP, SDK ports, etc. That's a compliance view vendor
+  tools don't give you: *is this camera exposing more attack surface than it should?*
+- **Fleet-wide syslog audit** — read-only reports of which cameras log to the correct receiver,
+  which are misconfigured, and which are unreachable, with a CSV trail.
+- **Inventory hygiene** — MAC/vendor/first-seen/last-seen tracking across the whole estate,
+  not just cameras.
+
+**Best used together:** keep the vendor tool for per-device depth, use UCAM for the estate-wide
+view and bulk configuration/audit. A typical loop: UCAM scans and flags (e.g. "camera X isn't
+logging, and has RTSP open") → vendor tool or the camera's web UI for the device-specific fix
+→ UCAM re-audit to confirm across the fleet.
+
 ## The workflow UCAM adds
 
 ```
@@ -135,6 +160,10 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 
 ## Notes & limitations
 
+- **Not a vendor-tool replacement** (see [Positioning](#positioning-supplements-vendor-tools-does-not-replace-them)):
+  firmware, video/stream settings, ONVIF users and device-level remediation belong in the
+  vendor's tooling. UCAM writes **one** setting group — the syslog destination — and audits the
+  rest.
 - **Docker Desktop for Windows:** raw sockets are limited; discovery falls back to TCP connect
   (and `-O` is skipped). Deploy on a Linux host for real /16 discovery.
 - Hikvision models only for writes (deliberate); Axis and others are classified, not touched.
