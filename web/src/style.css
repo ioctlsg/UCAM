@@ -49,6 +49,8 @@ button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: 600; }
 button.danger { border-color: var(--danger); color: var(--danger); margin-left: 6px; }
 button.tab.active { background: var(--accent); border-color: var(--accent); color: #06121f; }
+button.tab:disabled { opacity: 0.4; cursor: not-allowed; }
+button.tab:disabled:hover { border-color: inherit; }
 
 main { padding: 24px; max-width: 1300px; margin: 0 auto; }
 main.center {

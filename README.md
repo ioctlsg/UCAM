@@ -61,7 +61,7 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
                 banner — is treated as a camera asset and gets a vendor dropdown.
  2. CLASSIFY    The Camera column dropdown starts at "— Select vendor… —". Scan data never
                 decides anything: an asset with RTSP/web ports or a Hik banner is only
-                *suggested* ("scan suggests: Hikvision — select to enable its API"). You
+                *suggested* — the row shows "Additional camera configuration" until you act. You
                 choose the camera's vendor, and that choice is what activates the vendor's
                 API for this asset — syslog, NTP time sync, enrichment, all live today for
                 Hikvision. UCAM never calls a vendor API for an asset you have not explicitly
@@ -71,7 +71,7 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
  3. ENRICH      Optional, needs no syslog verification (it only reads): give the camera
                 username/password once per subnet run and UCAM pulls each selected camera's
                 exact model, firmware version, hardware version and serial over that vendor's
-                API. The row goes from "possible Hik — choose vendor" to
+                API. The row goes from "Additional camera configuration" to
                 "DS-2CD2132F-IS · fw V5.7.10", serial included for your asset register.
                 Wrong credentials simply report AuthenticationFailed.
  4. PROVE       Configure the syslog receiver (e.g. Kiwi at 172.20.47.29:1468 TCP) and run
@@ -174,6 +174,8 @@ Open **http://localhost:8080** and sign in with `ADMIN_USERNAME` / `ADMIN_PASSWO
 3. **Assets** tab → per-subnet *Audit* / *Apply* buttons; watch the Syslog badges update.
 4. **Assets** tab → per-subnet *Set NTP…* → server + timezone → *Test NTP server* →
    *Audit NTP* / *Apply NTP*; watch the NTP badges turn *synced*.
+5. The **Audit** tab is greyed out on purpose: baseline-vs-actual compliance reporting is
+   planned there, not built yet.
 
 ## Testing without cameras
 

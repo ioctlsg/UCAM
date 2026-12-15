@@ -66,7 +66,7 @@ $("#login-form").addEventListener("submit", async (e) => {
   }
 });
 $("#logout").addEventListener("click", logout);
-$$(".tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+$$(".tab").forEach((b) => b.addEventListener("click", () => { if (!b.disabled) show(b.dataset.view); }));
 
 /* ---------- assets (subnet-grouped landing + flat list) ---------- */
 let mode = localStorage.getItem("ucam_mode") || "subnets"; // 'subnets' | 'list'
@@ -563,7 +563,7 @@ function cameraCellAsset(a) {
   if (!a.camera_asset && !a.hik_suggested) return identity;
   const hint = a.hik_suggested && !a.camera_vendor ? ' style="border-color: var(--run)"' : "";
   const suggest = a.hik_suggested && !a.camera_vendor
-    ? '<div class="small" style="color:var(--run)">scan suggests: Hikvision — select to enable its API</div>'
+    ? '<div class="small" style="color:var(--run)">Additional camera configuration</div>'
     : "";
   const title =
     "Which camera API should UCAM use for this asset? Selecting a vendor activates that vendor's " +
@@ -606,7 +606,7 @@ function cameraCell(s) {
     );
   if (sugg)
     parts.push(
-      `<span class="badge run" title="Scan data suggests ${sugg} Hikvision camera(s) here, but no vendor has been selected yet — open the asset list and choose the vendor to activate its API.">${sugg} possible Hik — choose vendor</span>`
+      `<span class="badge run" title="Scan flagged ${sugg} camera(s) here, but no vendor has been selected yet — open the asset list and choose the vendor for additional camera configuration.">${sugg} additional camera configuration</span>`
     );
   if (rtsp) parts.push(`<span class="badge na" title="assets with RTSP port 554 open — select a vendor in the asset list to activate camera APIs">${rtsp} RTSP</span>`);
   return parts.join(" ");
