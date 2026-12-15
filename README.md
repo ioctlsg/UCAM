@@ -33,6 +33,26 @@ view and bulk configuration/audit. A typical loop: UCAM scans and flags (e.g. "c
 logging, and has RTSP open") → vendor tool or the camera's web UI for the device-specific fix
 → UCAM re-audit to confirm across the fleet.
 
+## What UCAM is, in priority order
+
+1. **First: an inventory.** The authoritative answer to *"what is on my network"* — every asset
+   per /24 with MAC, vendor, hostname, open ports/services, OS guess, alive state and
+   first/last-seen history. Everything else in UCAM hangs off this record. If you never touch
+   the syslog feature, the inventory alone is the product.
+2. **Second: an ontology that gives an agentic AI context.** The same data is deliberately
+   modeled so an AI agent can *understand* it, not just query it: every table and column carries
+   a SQL `COMMENT` describing its business meaning, the read-only `v_*` views expose
+   business-vocabulary views of the data (`is_alive`, `first_observed_at`, `syslog_status`…),
+   an `action_audit` ledger records who did what, and scoped API tokens let an agent act as
+   itself, under the same gates as a human. An agent — or an ontology compiler like
+   [NVIDIA Auto Ontology](https://github.com/NVIDIA/auto-ontology) — can therefore answer
+   questions like *"which cameras in 172.20.88.0/24 still aren't logging, and what did we
+   change last week?"* with governed definitions instead of guessed joins. The adoption playbook
+   is in [`docs/AGENTICS.md`](docs/AGENTICS.md); the syslog tooling above is simply the first
+   consumer of the inventory, and today's preparation for tomorrow's agent.
+3. **And the syslog workflow** — the first bulk configuration/audit built on top, proving the
+   inventory-then-act pattern.
+
 ## The workflow UCAM adds
 
 ```
