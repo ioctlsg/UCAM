@@ -1,0 +1,18 @@
+import os
+
+
+class Settings:
+    DATABASE_URL: str = os.environ.get(
+        "DATABASE_URL", "postgresql://ucam:change-me-strong-password@localhost:5432/ucam"
+    )
+    SCAN_TIMING: str = os.environ.get("SCAN_TIMING", "3")
+    SCAN_PORTS: str = os.environ.get("SCAN_PORTS", "top-100")
+    PING_TIMEOUT_SECONDS: int = int(os.environ.get("PING_TIMEOUT_SECONDS", "600"))
+    VERSION_TIMEOUT_SECONDS: int = int(os.environ.get("VERSION_TIMEOUT_SECONDS", "1200"))
+    VERSION_BATCH_SIZE: int = int(os.environ.get("VERSION_BATCH_SIZE", "25"))
+    SCAN_OS: bool = os.environ.get("SCAN_OS", "true").lower() in ("1", "true", "yes")
+    # Accuracy gate for osmatch entries nmap reports (it emits low-confidence guesses too)
+    OS_MIN_ACCURACY: int = int(os.environ.get("OS_MIN_ACCURACY", "70"))
+
+
+settings = Settings()

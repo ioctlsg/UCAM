@@ -1,0 +1,4 @@
+celery>=5.5
+redis>=6.1
+psycopg2-binary>=2.9.10
+packaging

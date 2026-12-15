@@ -1,0 +1,83 @@
+name: ucam
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ucam}
+      POSTGRES_USER: ${POSTGRES_USER:-ucam}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ucam} -d ${POSTGRES_DB:-ucam}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ucam}:${POSTGRES_PASSWORD:-change-me-strong-password}@db:5432/${POSTGRES_DB:-ucam}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-change-me-to-a-random-hex-string}
+      JWT_TTL_HOURS: ${JWT_TTL_HOURS:-12}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-admin-password}
+      SYSLOG_VERIFY_TTL_HOURS: ${SYSLOG_VERIFY_TTL_HOURS:-168}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: ./worker
+    restart: unless-stopped
+    # Raw sockets for nmap ping sweeps / SYN probes. On Docker Desktop for
+    # Windows these are limited; the scanner auto-falls back to TCP connect.
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ucam}:${POSTGRES_PASSWORD:-change-me-strong-password}@db:5432/${POSTGRES_DB:-ucam}
+      REDIS_URL: redis://redis:6379/0
+      SCAN_TIMING: ${SCAN_TIMING:-3}
+      SCAN_PORTS: ${SCAN_PORTS:-top-100}
+      PING_TIMEOUT_SECONDS: ${PING_TIMEOUT_SECONDS:-600}
+      VERSION_TIMEOUT_SECONDS: ${VERSION_TIMEOUT_SECONDS:-1200}
+      VERSION_BATCH_SIZE: ${VERSION_BATCH_SIZE:-25}
+      SCAN_OS: ${SCAN_OS:-true}
+      OS_MIN_ACCURACY: ${OS_MIN_ACCURACY:-70}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  web:
+    build: ./web
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+
+volumes:
+  db_data:
+  redis_data:

@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UCAM — Unify Configuration and Asset Management</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header id="topbar" class="hidden">
+    <div class="brand">U<span>CAM</span></div>
+    <nav>
+      <button data-view="assets" class="tab active">Assets</button>
+      <button data-view="scans" class="tab">Scans</button>
+      <button data-view="syslog" class="tab">Syslog</button>
+    </nav>
+    <div class="userbox">
+      <span id="whoami"></span>
+      <button id="logout" class="ghost">Sign out</button>
+    </div>
+  </header>
+
+  <!-- Login -->
+  <main id="login" class="center hidden">
+    <form id="login-form" class="card">
+      <h1>UCAM</h1>
+      <p class="muted">Unify Configuration and Asset Management</p>
+      <input id="username" placeholder="Username" autocomplete="username" required>
+      <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+      <button type="submit" class="primary">Sign in</button>
+      <p id="login-error" class="error"></p>
+    </form>
+  </main>
+
+  <!-- Assets -->
+  <main id="view-assets" class="hidden">
+    <section class="stats" id="stats"></section>
+    <section class="toolbar">
+      <div class="viewtoggle">
+        <button id="mode-subnets" class="active">By subnet</button>
+        <button id="mode-list">All assets</button>
+      </div>
+      <input id="asset-search" placeholder="Search IP, hostname, MAC, vendor…">
+      <select id="asset-alive">
+        <option value="">All assets</option>
+        <option value="true">Alive only</option>
+        <option value="false">Not seen recently</option>
+      </select>
+      <select id="asset-syslog">
+        <option value="">Syslog: any</option>
+        <option value="none">Never checked</option>
+        <option value="configured">Configured</option>
+        <option value="would_change">Needs change</option>
+        <option value="needs_review">Needs review</option>
+        <option value="failed">Failed</option>
+        <option value="not_hikvision">Not Hikvision</option>
+      </select>
+      <button id="asset-refresh" class="ghost">Refresh</button>
+      <button id="asset-export" class="ghost">Export CSV</button>
+    </section>
+    <p id="subnet-crumb" class="crumb hidden"></p>
+    <section id="subnets-wrap" class="card table-wrap">
+      <table id="subnets-table">
+        <thead><tr>
+          <th class="sortable" data-snet="subnet">Subnet <span class="arr"></span></th>
+          <th class="sortable" data-snet="alive">Alive <span class="arr"></span></th>
+          <th class="sortable" data-snet="total">Assets <span class="arr"></span></th>
+          <th>Syslog</th>
+          <th class="sortable" data-snet="last_seen">Last seen <span class="arr"></span></th>
+          <th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="pager">
+        <button id="snet-prev" class="ghost">‹ Prev</button>
+        <span id="snet-info"></span>
+        <button id="snet-next" class="ghost">Next ›</button>
+      </div>
+    </section>
+    <section id="assets-wrap" class="card table-wrap hidden">
+      <table id="assets-table">
+        <thead><tr>
+          <th class="sortable" data-sort="ip">IP <span class="arr"></span></th>
+          <th>MAC</th>
+          <th class="sortable" data-sort="vendor">Vendor <span class="arr"></span></th>
+          <th class="sortable" data-sort="hostname">Hostname <span class="arr"></span></th>
+          <th>Services</th>
+          <th class="sortable" data-sort="os">OS <span class="arr"></span></th>
+          <th>Alive</th>
+          <th>Syslog</th>
+          <th class="sortable" data-sort="last_seen">Last seen <span class="arr"></span></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="pager">
+        <button id="page-prev" class="ghost">‹ Prev</button>
+        <span id="page-info"></span>
+        <button id="page-next" class="ghost">Next ›</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Scans -->
+  <main id="view-scans" class="hidden">
+    <section class="card">
+      <h2>New scan</h2>
+      <div class="toolbar">
+        <input id="scan-target" placeholder="Target CIDR, e.g. 10.0.0.0/16">
+        <button id="scan-start" class="primary">Start scan</button>
+      </div>
+      <p class="muted">Targets up to /16. The scanner processes one /24 at a time (a /16 = 256 rounds).</p>
+      <p id="scan-error" class="error"></p>
+    </section>
+    <section class="card table-wrap">
+      <table id="scans-table">
+        <thead><tr>
+          <th>#</th><th>Target</th><th>Status</th><th>Progress</th><th>Failed</th><th>Started</th><th>Actions</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+    <section id="scan-detail" class="card hidden">
+      <h2>Subnet tasks <span id="detail-title"></span></h2>
+      <div id="subnet-list" class="subnet-grid"></div>
+    </section>
+  </main>
+
+  <!-- Syslog -->
+  <main id="view-syslog" class="hidden">
+    <section class="card" id="gate-card">
+      <h2>Syslog receiver <span id="gate-badge"></span></h2>
+      <div class="toolbar">
+        <input id="sl-host" placeholder="Receiver IP, e.g. 172.20.47.29">
+        <input id="sl-port" placeholder="Port" value="1468" style="max-width:110px">
+        <button id="sl-save" class="ghost">Save endpoint</button>
+        <button id="sl-test" class="primary" disabled>Test syslog</button>
+      </div>
+      <p class="muted" id="gate-hint">Configure the syslog receiver (e.g. Kiwi Syslog Server, TCP 1468), then run a test. Applying syslog settings to cameras stays locked until the test is confirmed on the receiver.</p>
+      <div id="gate-confirm" class="hidden">
+        <p>Test message with a one-time token sent to <span id="gate-dest" class="mono"></span>.</p>
+        <p class="muted">Check the receiver (Kiwi Syslog) for a UCAM test line — its token is deliberately not shown here. Type the token you saw into the box to unlock.</p>
+        <div class="toolbar">
+          <input id="sl-token" placeholder="Token from the receiver log">
+          <button id="sl-confirm" class="primary">Confirm receipt — unlock</button>
+        </div>
+      </div>
+      <p id="sl-error" class="error"></p>
+    </section>
+
+    <section class="card table-wrap">
+      <h2 class="card-title">Audit / apply history</h2>
+      <table id="hik-jobs-table">
+        <thead><tr>
+          <th>#</th><th>Subnet</th><th>Mode</th><th>Status</th><th>Progress</th>
+          <th>Configured</th><th>Changes</th><th>Failed</th><th>Started</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+    <section id="hik-detail" class="card hidden">
+      <h2>Camera results <span id="hik-detail-title"></span></h2>
+      <div id="hik-authfail" class="small hidden"></div>
+      <table id="hik-results-table">
+        <thead><tr>
+          <th>IP</th><th>Model</th><th>Previous server</th><th>Status</th><th>Detail</th><th>Checked</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <details class="card">
+      <summary>API tokens (for automation and future agents)</summary>
+      <div class="toolbar" style="margin-top:12px">
+        <input id="tok-name" placeholder="Token name, e.g. reports-agent">
+        <input id="tok-scopes" placeholder="scopes, e.g. read,scan" value="read">
+        <button id="tok-create" class="ghost">Create token</button>
+      </div>
+      <p id="tok-new" class="mono small" style="word-break:break-all"></p>
+      <table id="tokens-table">
+        <thead><tr><th>#</th><th>Name</th><th>Scopes</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </details>
+  </main>
+
+  <!-- Hikvision run dialog (audit/apply for a subnet) -->
+  <div id="hik-modal" class="modal hidden">
+    <div class="modal-card card">
+      <h2 id="hik-modal-title">Apply syslog</h2>
+      <p class="muted" id="hik-modal-sub"></p>
+      <div class="modal-fields">
+        <input id="hik-user" placeholder="Camera username" autocomplete="off">
+        <input id="hik-pass" type="password" placeholder="Camera password" autocomplete="new-password">
+        <input id="hik-apply-confirm" class="hidden" placeholder="Type APPLY to confirm the write">
+      </div>
+      <p class="small">Credentials are used only for this run — never stored in the database. Apply writes each camera's logServer settings and reads them back to verify.</p>
+      <p id="hik-modal-error" class="error"></p>
+      <div class="toolbar" style="justify-content:flex-end;margin:0">
+        <button id="hik-modal-cancel" class="ghost">Cancel</button>
+        <button id="hik-modal-run" class="primary">Run</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+fastapi>=0.130
+uvicorn[standard]>=0.35
+psycopg2-binary>=2.9.10
+celery>=5.5
+redis>=6.1
+PyJWT>=2.15
+bcrypt>=4.2
+pydantic>=2.10
+packaging

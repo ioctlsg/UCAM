@@ -1,0 +1,54 @@
+# Test-only overlay: mock Hikvision cameras + mock syslog receiver.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.test.yml up -d
+# The mocks reuse the api image (FastAPI/uvicorn already in it) with ./tests mounted.
+
+services:
+  mock-cam1:
+    build: ./api
+
+    command: ["uvicorn", "mock_hik:app", "--host", "0.0.0.0", "--port", "80"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_MODEL: DS-2CD2132F-IS
+
+  mock-cam2:
+    build: ./api
+
+    command: ["uvicorn", "mock_hik:app", "--host", "0.0.0.0", "--port", "80"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_MODEL: iDS-2CD7A46G0
+
+  mock-cam3-axis:
+    build: ./api
+
+    command: ["uvicorn", "mock_hik:app", "--host", "0.0.0.0", "--port", "80"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_MODEL: M3106-L  # not a Hikvision model -> must be reported NotHikvision
+
+  mock-cam4-authfail:
+    build: ./api
+
+    command: ["uvicorn", "mock_hik:app", "--host", "0.0.0.0", "--port", "80"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_REJECT_AUTH: "1"
+
+  mock-syslog:
+    build: ./api
+
+    command: ["uvicorn", "mock_syslog:app", "--host", "0.0.0.0", "--port", "8081"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    ports:
+      - "127.0.0.1:8081:8081"  # E2E script reads received lines from the host

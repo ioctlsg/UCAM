@@ -1,0 +1,612 @@
+/* UCAM dashboard — vanilla JS, talks to /api via same-origin nginx proxy. */
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => document.querySelectorAll(sel);
+
+let token = localStorage.getItem("ucam_token") || null;
+let me = localStorage.getItem("ucam_user") || "";
+let page = 0;
+const PAGE_SIZE = 25;
+let pollTimer = null;
+
+async function api(path, opts = {}) {
+  const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  if (token) headers.Authorization = "Bearer " + token;
+  const res = await fetch("/api" + path, { ...opts, headers });
+  if (res.status === 401 && !path.startsWith("/auth/")) {
+    logout();
+    throw new Error("Session expired");
+  }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.detail || res.statusText);
+  return body;
+}
+
+function logout() {
+  token = null;
+  localStorage.removeItem("ucam_token");
+  stopPolling();
+  show("login");
+}
+
+function show(view) {
+  for (const id of ["login", "view-assets", "view-scans", "view-syslog"]) $("#" + id).classList.add("hidden");
+  $("#topbar").classList.toggle("hidden", !token);
+  $("#login").classList.toggle("hidden", !!token);
+  if (!token) return;
+  $("#view-" + view).classList.remove("hidden");
+  $$(".tab").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  if (view === "assets") refreshAssetView();
+  if (view === "scans") refreshScans();
+  if (view === "syslog") refreshSyslog();
+}
+
+function stopPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+}
+
+/* ---------- auth ---------- */
+$("#login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("#login-error").textContent = "";
+  try {
+    const r = await api("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username: $("#username").value, password: $("#password").value }),
+    });
+    token = r.access_token;
+    me = r.username;
+    localStorage.setItem("ucam_token", token);
+    localStorage.setItem("ucam_user", me);
+    $("#whoami").textContent = me;
+    show("assets");
+  } catch (err) {
+    $("#login-error").textContent = err.message;
+  }
+});
+$("#logout").addEventListener("click", logout);
+$$(".tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+
+/* ---------- assets (subnet-grouped landing + flat list) ---------- */
+let mode = localStorage.getItem("ucam_mode") || "subnets"; // 'subnets' | 'list'
+let subnetFilter = null;
+let sort = "last_seen", dir = "desc";
+let snetPage = 0, snetSort = "ip", snetDir = "asc";
+
+function fmtTime(s) {
+  return s ? new Date(s).toLocaleString() : "";
+}
+function badge(ok, textYes, textNo) {
+  return `<span class="badge ${ok ? "ok" : "off"}">${ok ? textYes : textNo}</span>`;
+}
+function filters() {
+  const q = encodeURIComponent($("#asset-search").value.trim());
+  const alive = $("#asset-alive").value;
+  const syslog = $("#asset-syslog").value;
+  let s = "";
+  if (q) s += "&q=" + q;
+  if (alive) s += "&alive=" + alive;
+  if (syslog) s += "&syslog=" + syslog;
+  return s;
+}
+function setArrows(tableSel, active) {
+  document.querySelectorAll(tableSel + " th .arr").forEach((el) => (el.textContent = ""));
+  const th = document.querySelector(`${tableSel} th[data-sort="${active.key}"], ${tableSel} th[data-snet="${active.key}"]`);
+  if (th) th.querySelector(".arr").textContent = active.dir === "asc" ? "▲" : "▼";
+}
+
+function setModeButtons() {
+  $("#mode-subnets").classList.toggle("active", mode === "subnets" && !subnetFilter);
+  $("#mode-list").classList.toggle("active", mode === "list" || !!subnetFilter);
+}
+
+function refreshAssetView() {
+  stopPolling();
+  const grouped = mode === "subnets" && !subnetFilter;
+  $("#subnets-wrap").classList.toggle("hidden", !grouped);
+  $("#assets-wrap").classList.toggle("hidden", grouped);
+  const crumb = $("#subnet-crumb");
+  if (subnetFilter) {
+    crumb.classList.remove("hidden");
+    crumb.innerHTML = `Assets in <b class="mono">${subnetFilter}</b> <button class="ghost" id="crumb-back">← all subnets</button>`;
+    $("#crumb-back").onclick = () => {
+      subnetFilter = null;
+      mode = "subnets";
+      setModeButtons();
+      refreshAssetView();
+    };
+  } else {
+    crumb.classList.add("hidden");
+  }
+  api("/stats").then(renderStats).catch(() => {});
+  if (grouped) refreshSubnets();
+  else refreshAssets();
+}
+
+async function refreshSubnets() {
+  try {
+    const data = await api(
+      `/assets/subnets?limit=${PAGE_SIZE}&offset=${snetPage * PAGE_SIZE}&sort=${snetSort}&dir=${snetDir}${filters()}`
+    );
+    const tbody = $("#subnets-table tbody");
+    tbody.innerHTML = data.items
+      .map(
+        (s) => `<tr class="clickable" data-subnet="${s.subnet}">
+        <td class="mono strong">${s.subnet}</td>
+        <td>${s.alive} / ${s.total}</td>
+        <td>${s.total}</td>
+        <td>${s.syslog_configured ? `<span class="badge ok">${s.syslog_configured} configured</span>` : '<span class="badge na">—</span>'}</td>
+        <td class="small">${fmtTime(s.last_seen)}</td>
+        <td class="rowactions">
+          ${gateVerified && s.alive > 0 ? `<button class="ghost hik-btn" data-mode="audit">Audit</button>
+          <button class="primary hik-btn" data-mode="apply">Apply ▸</button>` : ""}
+          <button class="ghost">View →</button>
+        </td>
+      </tr>`
+      )
+      .join("");
+    tbody.querySelectorAll("tr").forEach((tr) => {
+      tr.addEventListener("click", (e) => {
+        if (e.target.classList.contains("hik-btn")) return;
+        subnetFilter = tr.dataset.subnet;
+        page = 0;
+        setModeButtons();
+        refreshAssetView();
+      });
+    });
+    tbody.querySelectorAll(".hik-btn").forEach((btn) =>
+      btn.addEventListener("click", () =>
+        openHikModal(btn.closest("tr").dataset.subnet, btn.dataset.mode)
+      )
+    );
+    const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+    $("#snet-info").textContent = `${data.total} subnets — page ${snetPage + 1} / ${pages}`;
+    setArrows("#subnets-table", { key: snetSort, dir: snetDir });
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function refreshAssets() {
+  try {
+    const sub = subnetFilter ? "&subnet=" + encodeURIComponent(subnetFilter) : "";
+    const data = await api(
+      `/assets?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}&sort=${sort}&dir=${dir}${sub}${filters()}`
+    );
+    const tbody = $("#assets-table tbody");
+    tbody.innerHTML = data.items
+      .map(
+        (a) => `<tr>
+        <td class="mono">${a.ip}</td>
+        <td class="mono">${a.mac || ""}</td>
+        <td>${a.vendor || ""}</td>
+        <td>${a.hostname || ""}</td>
+        <td class="mono small">${a.services || ""}</td>
+        <td>${a.os_guess || ""}</td>
+        <td>${badge(a.alive, "up", "down")}</td>
+        <td>${syslogBadge(a.syslog_status, a.syslog_server)}</td>
+        <td class="small">${fmtTime(a.last_seen)}</td>
+      </tr>`
+      )
+      .join("");
+    const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+    $("#page-info").textContent = `${data.total} assets — page ${page + 1} / ${pages}`;
+    setArrows("#assets-table", { key: sort, dir });
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function renderStats(s) {
+  $("#stats").innerHTML = [
+    ["Assets known", s.total_assets],
+    ["Alive", s.alive_assets],
+    ["Scans running", s.jobs_running],
+    ["Scans completed", s.jobs_completed],
+    ["Last scan", fmtTime(s.last_scan_at) || "—"],
+  ]
+    .map(([k, v]) => `<div class="stat card"><div class="stat-k">${k}</div><div class="stat-v">${v}</div></div>`)
+    .join("");
+}
+
+$("#mode-subnets").addEventListener("click", () => {
+  mode = "subnets";
+  subnetFilter = null;
+  snetPage = 0;
+  localStorage.setItem("ucam_mode", mode);
+  setModeButtons();
+  refreshAssetView();
+});
+$("#mode-list").addEventListener("click", () => {
+  mode = "list";
+  subnetFilter = null;
+  page = 0;
+  localStorage.setItem("ucam_mode", mode);
+  setModeButtons();
+  refreshAssetView();
+});
+
+document.querySelectorAll("#assets-table th[data-sort]").forEach((th) =>
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    if (sort === key) dir = dir === "asc" ? "desc" : "asc";
+    else {
+      sort = key;
+      dir = key === "ip" ? "asc" : "desc";
+    }
+    refreshAssets();
+  })
+);
+document.querySelectorAll("#subnets-table th[data-snet]").forEach((th) =>
+  th.addEventListener("click", () => {
+    const key = th.dataset.snet;
+    if (snetSort === key) snetDir = snetDir === "asc" ? "desc" : "asc";
+    else {
+      snetSort = key;
+      snetDir = "asc";
+    }
+    refreshSubnets();
+  })
+);
+
+$("#asset-refresh").addEventListener("click", refreshAssetView);
+$("#asset-search").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    page = snetPage = 0;
+    refreshAssetView();
+  }
+});
+$("#asset-alive").addEventListener("change", () => {
+  page = snetPage = 0;
+  refreshAssetView();
+});
+$("#asset-syslog").addEventListener("change", () => {
+  page = snetPage = 0;
+  refreshAssetView();
+});
+$("#page-prev").addEventListener("click", () => {
+  if (page > 0) {
+    page--;
+    refreshAssets();
+  }
+});
+$("#page-next").addEventListener("click", () => {
+  page++;
+  refreshAssets();
+});
+$("#snet-prev").addEventListener("click", () => {
+  if (snetPage > 0) {
+    snetPage--;
+    refreshSubnets();
+  }
+});
+$("#snet-next").addEventListener("click", () => {
+  snetPage++;
+  refreshSubnets();
+});
+$("#asset-export").addEventListener("click", async () => {
+  // Authenticated download: fetch the CSV as a blob, then hand it to the browser.
+  let params = filters();
+  if (subnetFilter) params += (params ? "&" : "?") + "subnet=" + encodeURIComponent(subnetFilter);
+  try {
+    const res = await fetch("/api/assets/export" + (params ? "?" + params.replace(/^&/, "") : ""), {
+      headers: { Authorization: "Bearer " + token },
+    });
+    if (!res.ok) throw new Error("Export failed (" + res.status + ")");
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download =
+      res.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] || "ucam-assets.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (err) {
+    console.error(err);
+  }
+});
+
+/* ---------- scans ---------- */
+async function refreshScans() {
+  try {
+    const data = await api("/scans?limit=50");
+    const tbody = $("#scans-table tbody");
+    tbody.innerHTML = data.items
+      .map((j) => {
+        const pct = j.total_subnets ? Math.round(((j.completed_subnets + j.failed_subnets) / j.total_subnets) * 100) : 0;
+        const running = j.status === "running" || j.status === "pending";
+        return `<tr>
+        <td>${j.id}</td>
+        <td class="mono">${j.target_cidr}</td>
+        <td>${statusBadge(j.status)}</td>
+        <td><div class="bar"><div class="fill" style="width:${pct}%"></div></div>
+            <span class="small">${j.completed_subnets}/${j.total_subnets} subnets</span></td>
+        <td>${j.failed_subnets || ""}</td>
+        <td class="small">${fmtTime(j.started_at)}</td>
+        <td>
+          <button class="ghost" onclick="showSubnets(${j.id})">Details</button>
+          ${running ? `<button class="danger" onclick="cancelScan(${j.id})">Cancel</button>` : ""}
+        </td>
+      </tr>`;
+      })
+      .join("");
+    const anyRunning = data.items.some((j) => j.status === "running" || j.status === "pending");
+    stopPolling();
+    if (anyRunning && $("#view-scans").classList.contains("hidden") === false) {
+      pollTimer = setTimeout(refreshScans, 4000);
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function statusBadge(s) {
+  const cls = { completed: "ok", running: "run", pending: "run", failed: "off", cancelled: "off" }[s] || "";
+  return `<span class="badge ${cls}">${s}</span>`;
+}
+
+$("#scan-start").addEventListener("click", async () => {
+  $("#scan-error").textContent = "";
+  try {
+    await api("/scans", { method: "POST", body: JSON.stringify({ target: $("#scan-target").value.trim() }) });
+    $("#scan-target").value = "";
+    refreshScans();
+  } catch (err) {
+    $("#scan-error").textContent = err.message;
+  }
+});
+
+window.cancelScan = async (id) => {
+  if (!confirm(`Cancel scan #${id}?`)) return;
+  await api(`/scans/${id}/cancel`, { method: "POST" });
+  refreshScans();
+};
+
+window.showSubnets = async (id) => {
+  const job = await api(`/scans/${id}`);
+  $("#detail-title").textContent = `— job #${id} (${job.target_cidr})`;
+  $("#subnet-list").innerHTML = job.subnets
+    .map((t) => `<span class="chip ${t.status}" title="${t.error || ""}">${t.subnet}${t.live_hosts != null ? " · " + t.live_hosts : ""}</span>`)
+    .join("");
+  $("#scan-detail").classList.remove("hidden");
+};
+
+/* ---------- syslog gate + Hikvision audit/apply ---------- */
+let gateVerified = false;
+let gateStatus = "none";
+let gatePoll = null;
+let hikPoll = null;
+
+function syslogBadge(status, server) {
+  if (!status) return '<span class="badge na" title="never checked">—</span>';
+  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na" }[status] || "na";
+  return `<span class="badge ${cls}" title="${server || ""}">${status.replace(/_/g, " ")}</span>`;
+}
+
+async function refreshGate() {
+  try {
+    const d = await api("/syslog/endpoint");
+    gateStatus = d.endpoint ? d.endpoint.status : "none";
+    gateVerified = d.gate.verified;
+    renderGate(d.endpoint);
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function renderGate(ep) {
+  const b = $("#gate-badge");
+  const map = {
+    none: ["na", "no endpoint"],
+    unverified: ["off", "🔒 not verified"],
+    pending_confirm: ["run", "🔒 awaiting confirmation"],
+    verified: ["ok", "🔓 verified"],
+    failed: ["off", "🔒 test failed"],
+  };
+  const [cls, label] = map[ep ? ep.status : "none"] || map.unverified;
+  b.innerHTML = `<span class="badge ${cls}">${label}</span>`;
+  $("#sl-test").disabled = !ep;
+  if (ep) {
+    $("#sl-host").value = $("#sl-host").value || ep.host;
+    $("#sl-port").value = $("#sl-port").value || ep.port;
+  }
+  $("#gate-confirm").classList.toggle("hidden", !ep || ep.status !== "pending_confirm");
+  if (ep && ep.status === "pending_confirm") $("#gate-dest").textContent = `${ep.host}:${ep.port}`;
+  const hints = {
+    none: "Configure the syslog receiver (e.g. Kiwi Syslog Server, TCP 1468), then run a test.",
+    unverified: "Run a test: UCAM sends a tokened message to the receiver. Applying stays locked until you confirm the token on the receiver.",
+    pending_confirm: "Look at the receiver log, then type the token from the UCAM test line below.",
+    verified: ep ? `Verified ${fmtTime(ep.verified_at)}. Subnet Audit/Apply buttons are enabled on the Assets page.` : "",
+    failed: ep ? `Last test failed: ${ep.test_error || "unknown error"}. Fix the receiver/firewall and test again.` : "",
+  };
+  $("#gate-hint").textContent = hints[ep ? ep.status : "none"] || "";
+  if (ep && ep.status === "failed") $("#sl-error").textContent = "";
+}
+
+function pollGateUntilSettled(n = 10) {
+  clearTimeout(gatePoll);
+  let left = n;
+  const tick = async () => {
+    await refreshGate();
+    if (--left > 0 && (gateStatus === "unverified")) gatePoll = setTimeout(tick, 2000);
+  };
+  gatePoll = setTimeout(tick, 1500);
+}
+
+async function refreshSyslog() {
+  await refreshGate();
+  refreshHikJobs();
+  refreshTokens();
+}
+
+async function refreshHikJobs() {
+  try {
+    const jobs = await api("/syslog/jobs");
+    const tbody = $("#hik-jobs-table tbody");
+    tbody.innerHTML = jobs
+      .map(
+        (j) => {
+          const pct = j.total ? Math.round((j.done / j.total) * 100) : 0;
+          const running = j.status === "running" || j.status === "pending";
+          return `<tr>
+          <td>${j.id}</td>
+          <td class="mono">${j.subnet}</td>
+          <td>${j.mode}</td>
+          <td>${hikStatusBadge(j.status)}</td>
+          <td><div class="bar"><div class="fill" style="width:${pct}%"></div></div><span class="small">${j.done}/${j.total}</span></td>
+          <td>${j.configured || ""}</td>
+          <td>${j.would_change || ""}</td>
+          <td>${[j.failed && j.failed + " err", j.auth_failed && j.auth_failed + " auth"].filter(Boolean).join(", ")}</td>
+          <td class="small">${fmtTime(j.started_at)}</td>
+          <td><button class="ghost" onclick="showHik(${j.id})">Results</button></td>
+        </tr>`;
+        }
+      )
+      .join("") || '<tr><td colspan="10" class="muted">No audit/apply runs yet.</td></tr>';
+    clearTimeout(hikPoll);
+    if (jobs.some((j) => j.status === "running" || j.status === "pending")) {
+      hikPoll = setTimeout(refreshHikJobs, 3000);
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function hikStatusBadge(s) {
+  const cls = { completed: "ok", running: "run", pending: "run", aborted: "run", failed: "off" }[s] || "";
+  return `<span class="badge ${cls}">${s}</span>`;
+}
+
+window.showHik = async (id) => {
+  const j = await api(`/syslog/jobs/${id}`);
+  $("#hik-detail-title").textContent = `— job #${id} (${j.subnet}, ${j.mode})${j.error ? " · " + j.error : ""}`;
+  const authFails = j.results.filter((r) => r.status === "AuthenticationFailed").map((r) => r.ip);
+  const af = $("#hik-authfail");
+  af.classList.toggle("hidden", authFails.length === 0);
+  if (authFails.length) af.innerHTML = `Authentication failed on: <span class="mono">${authFails.join(", ")}</span> — rerun with the correct account.`;
+  $("#hik-results-table tbody").innerHTML = j.results
+    .map(
+      (r) => `<tr>
+      <td class="mono">${r.ip}</td>
+      <td>${r.model || ""}</td>
+      <td class="mono small">${[r.previous_server, r.previous_port].filter(Boolean).join(":") || ""}</td>
+      <td>${hikStatusBadge(r.status)}</td>
+      <td class="small">${r.detail || ""}</td>
+      <td class="small">${fmtTime(r.checked_at)}</td>
+    </tr>`
+    )
+    .join("");
+  $("#hik-detail").classList.remove("hidden");
+};
+
+/* gate actions */
+$("#sl-save").addEventListener("click", async () => {
+  $("#sl-error").textContent = "";
+  try {
+    await api("/syslog/endpoint", {
+      method: "PUT",
+      body: JSON.stringify({ host: $("#sl-host").value.trim(), port: parseInt($("#sl-port").value, 10) }),
+    });
+    await refreshGate();
+  } catch (err) {
+    $("#sl-error").textContent = err.message;
+  }
+});
+$("#sl-test").addEventListener("click", async () => {
+  $("#sl-error").textContent = "";
+  try {
+    await api("/syslog/endpoint/test", { method: "POST" });
+    pollGateUntilSettled();
+  } catch (err) {
+    $("#sl-error").textContent = err.message;
+  }
+});
+$("#sl-confirm").addEventListener("click", async () => {
+  $("#sl-error").textContent = "";
+  try {
+    await api("/syslog/endpoint/confirm", { method: "POST", body: JSON.stringify({ token: $("#sl-token").value.trim() }) });
+    $("#sl-token").value = "";
+    await refreshGate();
+  } catch (err) {
+    $("#sl-error").textContent = err.message;
+    await refreshGate();
+  }
+});
+
+/* Hikvision run dialog */
+let hikCtx = null;
+function openHikModal(subnet, mode) {
+  hikCtx = { subnet, mode };
+  $("#hik-modal-title").textContent = (mode === "apply" ? "Apply syslog to " : "Audit syslog on ") + subnet;
+  $("#hik-modal-sub").textContent =
+    mode === "apply"
+      ? `Every alive address in ${subnet} is probed; recognized Hikvision cameras are pointed at the verified syslog receiver with read-back verification. This WRITES camera settings.`
+      : `Read-only: ${subnet}'s alive addresses are probed, nothing is written to the cameras.`;
+  $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");
+  $("#hik-user").value = "";
+  $("#hik-pass").value = "";
+  $("#hik-apply-confirm").value = "";
+  $("#hik-modal-error").textContent = "";
+  $("#hik-modal").classList.remove("hidden");
+}
+$("#hik-modal-cancel").addEventListener("click", () => $("#hik-modal").classList.add("hidden"));
+$("#hik-modal-run").addEventListener("click", async () => {
+  $("#hik-modal-error").textContent = "";
+  const body = {
+    subnet: hikCtx.subnet,
+    mode: hikCtx.mode,
+    camera_username: $("#hik-user").value.trim(),
+    camera_password: $("#hik-pass").value,
+  };
+  if (hikCtx.mode === "apply") body.confirm = $("#hik-apply-confirm").value.trim();
+  try {
+    await api("/syslog/jobs", { method: "POST", body: JSON.stringify(body) });
+    $("#hik-modal").classList.add("hidden");
+    show("syslog");
+  } catch (err) {
+    $("#hik-modal-error").textContent = err.message;
+  }
+});
+
+/* API tokens */
+async function refreshTokens() {
+  try {
+    const toks = await api("/tokens");
+    $("#tokens-table tbody").innerHTML = toks
+      .map(
+        (t) => `<tr>
+        <td>${t.id}</td><td>${t.name}</td><td class="mono small">${t.scopes.join(", ")}</td>
+        <td class="small">${fmtTime(t.created_at)}</td><td class="small">${fmtTime(t.last_used_at) || "—"}</td>
+        <td><button class="danger" onclick="revokeToken(${t.id}, '${t.name.replace(/'/g, "")}')">Revoke</button></td>
+      </tr>`
+      )
+      .join("") || '<tr><td colspan="6" class="muted">No tokens.</td></tr>';
+  } catch (err) {
+    console.error(err);
+  }
+}
+$("#tok-create").addEventListener("click", async () => {
+  const scopes = $("#tok-scopes").value.split(",").map((s) => s.trim()).filter(Boolean);
+  try {
+    const t = await api("/tokens", { method: "POST", body: JSON.stringify({ name: $("#tok-name").value.trim(), scopes }) });
+    $("#tok-new").textContent = `New token (shown once — store it now): ${t.token}`;
+    $("#tok-name").value = "";
+    refreshTokens();
+  } catch (err) {
+    $("#tok-new").textContent = err.message;
+  }
+});
+window.revokeToken = async (id, name) => {
+  if (!confirm(`Revoke token '${name}'? Users of it stop working immediately.`)) return;
+  await api(`/tokens/${id}`, { method: "DELETE" });
+  refreshTokens();
+};
+
+/* ---------- boot ---------- */
+if (token) {
+  $("#whoami").textContent = me;
+  refreshGate();
+  show("assets");
+} else {
+  show("login");
+}

@@ -1,0 +1,152 @@
+# UCAM — Unify Configuration and Asset Management
+
+**Network asset discovery + Hikvision camera syslog enrolment** in one 3-tier containerized app.
+
+UCAM builds on [IPAsset](https://github.com/ioctlsg/IPAsset) (Nmap discovery, subnet-grouped
+inventory, CSV export) and adds the workflow from
+[hikvision-syslog](https://github.com/ioctlsg/hikvision-syslog): point cameras at a syslog
+receiver — but only after the receiver has been *proven*, and driven straight from the
+discovered inventory instead of hand-typed IP lists.
+
+## The workflow UCAM adds
+
+```
+ 1. SCAN        Nmap finds your assets, including cameras, per /24.
+ 2. PROVE       Configure the syslog receiver (e.g. Kiwi at 172.20.47.29:1468 TCP) and run
+                a test. UCAM sends a message carrying a one-time token. The token is NOT
+                shown in the UI — you read it back from the receiver to unlock the gate.
+ 3. APPLY       Only now do "Audit subnet" / "Apply to subnet" buttons appear. A run walks
+                the alive assets of a /24, recognizes Hikvision cameras over ISAPI, and
+                (in apply mode) sets their syslog server with read-back verification.
+ 4. TRACK       Every asset gets a syslog badge (configured / needs change / failed / not a
+                Hik camera) in the inventory, subnet rollups, filters, and CSV export.
+```
+
+The gate is enforced **server-side** (HTTP 423), not just in the UI: changing the receiver or
+letting the verification age past `SYSLOG_VERIFY_TTL_HOURS` (default 7 days) re-locks everything.
+
+## What it does
+
+**Discovery (from IPAsset):**
+- Target CIDR up to /16, expanded to **/24 units processed one at a time** (resumable, cancellable).
+- Ping sweep, then `-sV` version detection (+ `-O` OS fingerprinting where raw sockets work).
+- Searchable, sortable (numeric IP order), subnet-grouped inventory; CSV export of the filtered view.
+
+**Syslog enrolment (new):**
+- Verification gate: TCP test message + operator token confirmation (receipt on the receiver is
+  the only proof — a read-back from the camera is not delivery).
+- A Python port of the original PowerShell tool's safety rules, running in the Celery worker:
+  - only `DS-2*` / `iDS-2*` / `DS-QACAM` models are touched (`deviceInfo` gate);
+  - `logServer` capabilities validated before any write (IP mode, port min/max, values);
+  - unrelated fields (including transport) preserved verbatim;
+  - apply = keep **before-XML backup** → PUT → read-back verify; uncertain writes abort the run (`WriteNeedsReview`);
+  - authentication failures are collected, never retried with the same account;
+  - camera credentials are entered per run and **never stored** — not in Postgres, not on disk.
+- Apply requires typing `APPLY` in the dialog; the API independently demands `confirm: "APPLY"`.
+
+**Agent-ready foundations:**
+- Every table/column has SQL `COMMENT`s (an ontology compiler's vocabulary);
+- curated read-only views (`v_assets`, `v_subnets`, `v_camera_syslog_state`, `v_scan_jobs`,
+  `v_syslog_endpoints`) + a `ucam_agent` Postgres role;
+- `action_audit` ledger for every consequential action, human or machine;
+- scoped API tokens (`read` / `scan` / `syslog_apply`) so a future agent acts as itself, under
+  the same gate; see [`docs/AGENTICS.md`](docs/AGENTICS.md).
+
+## Architecture
+
+```
+┌─────────────────────── Tier 1: Presentation ────────────────────────┐
+│  web (nginx) — dashboard on http://localhost:8080, proxies /api     │
+└──────────────────────────────┬──────────────────────────────────────┘
+                               │ REST (JWT or ucam_ token)
+┌─────────────────────── Tier 2: Application ─────────────────────────┐
+│  api (FastAPI)             worker (Celery, concurrency 1)           │
+│  · auth scans assets       · scan_subnet — one /24 per task         │
+│  · syslog gate + jobs ─►   · syslog_test — TCP token message        │
+│  · scoped API tokens       · hik_run — ISAPI audit/apply per /24    │
+│  · action audit ledger     · chains next /24 after each finish      │
+└──────────────┬──────────────────┬───────────────────────────────────┘
+               │                  │ redis (job queue)
+┌──────────────▼──────────────────▼── Tier 3: Data ───────────────────┐
+│  db (PostgreSQL) — ip_assets (+syslog status) · asset_ports ·       │
+│  scan_jobs · subnet_tasks · syslog_endpoints · hik_apply_jobs ·     │
+│  hik_camera_results · action_audit · api_tokens · users · v_* views │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+## Quick start
+
+```bash
+git clone https://github.com/ioctlsg/UCAM.git
+cd UCAM
+cp .env.example .env        # then edit: DB password, SECRET_KEY, admin credentials
+docker compose up -d --build
+```
+
+Open **http://localhost:8080** and sign in with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`.
+
+1. **Scans** tab → scan your network (e.g. `192.168.1.0/24`).
+2. **Syslog** tab → receiver host/port → *Test syslog* → read the token in Kiwi → *Confirm receipt*.
+3. **Assets** tab → per-subnet *Audit* / *Apply* buttons; watch the Syslog badges update.
+
+## Testing without cameras
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build
+python tests/e2e_syslog.py   # needs requests + a reachable docker CLI
+docker compose -f docker-compose.yml -f docker-compose.test.yml down
+```
+
+The overlay adds four mock ISAPI devices (two Hikvision models, one Axis model, one that
+rejects authentication) and a TCP syslog receiver that records every line. The E2E suite
+walks the full lifecycle and asserts the gate cannot be bypassed (locked → 423, wrong token
+→ re-test, apply → read-back, badges, scopes, audit ledger).
+
+## API
+
+All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer ucam_…`
+(scoped token). Interactive docs via FastAPI `/docs` on the api service.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/auth/login` | Get JWT |
+| POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` | Discovery jobs |
+| GET | `/api/assets?q=&alive=&syslog=&subnet=&sort=&dir=` | Inventory search (`syslog`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`not_hikvision`) |
+| GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
+| GET/PUT | `/api/syslog/endpoint` | Read / replace receiver (replacing re-locks the gate) |
+| POST | `/api/syslog/endpoint/test` | Send tokened TCP test message |
+| POST | `/api/syslog/endpoint/confirm` | `{"token": "…"}` — unlock with the token seen on the receiver |
+| POST | `/api/syslog/jobs` | `{"subnet", "mode": "audit|apply", "confirm": "APPLY", "camera_username", "camera_password"}` — 423 unless verified |
+| GET | `/api/syslog/jobs[/{id}]` | Run history / per-camera results |
+| POST/GET/DELETE | `/api/tokens[/{id}]` | Mint (shown once) / list / revoke scoped API tokens |
+
+## Security notes
+
+- **Camera credentials** are entered per run, passed to the worker via the Redis queue, and
+  held in memory only. Redis is internal to the compose network; do not publish it.
+- **The gate is authoritative in the API**, twice: the endpoint must be `verified` when the job
+  is created *and* when the worker picks it up.
+- **API tokens** are shown once, stored as SHA-256, and scope-limited; the syslog gate applies
+  to tokens exactly as to humans (endpoint changes/token confirmations require an interactive login).
+- **Audit ledger**: endpoint changes, tests, (failed) confirmations, scans, audits/applies and
+  token lifecycle land in `action_audit`. Never any secrets.
+- The ISAPI engine never bypasses TLS certificate validation and never touches reboot,
+  firmware, IP, password or video settings.
+
+## Notes & limitations
+
+- **Docker Desktop for Windows:** raw sockets are limited; discovery falls back to TCP connect
+  (and `-O` is skipped). Deploy on a Linux host for real /16 discovery.
+- Hikvision models only for writes (deliberate); Axis and others are classified, not touched.
+- Syslog *transport* is not switched (validated camera schemas have no such field — same
+  finding as the original PowerShell tool); cameras set to UDP keep their transport selector.
+- Single-admin auth + scoped tokens; no multi-user RBAC yet.
+
+## Development
+
+```bash
+docker compose up -d db redis
+pip install -r api/requirements.txt -r worker/requirements.txt
+uvicorn app.main:app --app-dir api --reload            # API on :8000
+celery -A app.celery_app worker -c 1 --app-dir worker  # needs nmap locally
+```

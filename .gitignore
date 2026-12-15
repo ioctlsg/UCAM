@@ -1,0 +1,28 @@
+# Environment / secrets
+.env
+*.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Node / web
+node_modules/
+dist/
+
+# nmap artifacts / scan output
+*.nmap
+*.xml.gz
+scans/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

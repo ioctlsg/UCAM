@@ -1,0 +1,86 @@
+-- UCAM core schema (applied automatically on first PostgreSQL boot)
+-- Column/table COMMENTs are deliberate: they are the vocabulary an ontology
+-- compiler (e.g. NVIDIA Auto Ontology) or an LLM agent harvests to understand
+-- what every field means without external documentation. See docs/AGENTICS.md.
+
+CREATE TABLE IF NOT EXISTS users (
+    id            BIGSERIAL PRIMARY KEY,
+    username      TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE users IS 'Interactive human operators. API agents authenticate via api_tokens, not users.';
+
+-- One scan request, e.g. "10.0.0.0/16", expanded into per-/24 tasks.
+CREATE TABLE IF NOT EXISTS scan_jobs (
+    id                BIGSERIAL PRIMARY KEY,
+    target_cidr       CIDR NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending'
+                      CHECK (status IN ('pending','running','completed','failed','cancelled')),
+    total_subnets     INT NOT NULL DEFAULT 0,
+    completed_subnets INT NOT NULL DEFAULT 0,
+    failed_subnets    INT NOT NULL DEFAULT 0,
+    created_by        BIGINT REFERENCES users(id),
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at        TIMESTAMPTZ,
+    finished_at       TIMESTAMPTZ
+);
+COMMENT ON TABLE scan_jobs IS 'A network discovery request (Nmap), expanded into one subnet_task per /24.';
+COMMENT ON COLUMN scan_jobs.target_cidr IS 'IPv4 network to discover; at most /16.';
+COMMENT ON COLUMN scan_jobs.status IS 'pending|running|completed|failed|cancelled';
+
+-- One unit of work: the scanner always handles exactly one /24 per task.
+CREATE TABLE IF NOT EXISTS subnet_tasks (
+    id         BIGSERIAL PRIMARY KEY,
+    job_id     BIGINT NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
+    subnet     CIDR NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending','running','done','failed','skipped')),
+    live_hosts INT,
+    error      TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    UNIQUE (job_id, subnet)
+);
+CREATE INDEX IF NOT EXISTS subnet_tasks_job_status_idx ON subnet_tasks (job_id, status);
+COMMENT ON TABLE subnet_tasks IS 'One /24 discovered by exactly one worker task; the scan unit of work.';
+
+-- The inventory: what is on the network.
+CREATE TABLE IF NOT EXISTS ip_assets (
+    id               BIGSERIAL PRIMARY KEY,
+    ip               INET NOT NULL UNIQUE,
+    mac              TEXT,
+    vendor           TEXT,
+    hostname         TEXT,
+    os_guess         TEXT,
+    alive            BOOLEAN NOT NULL DEFAULT TRUE,
+    first_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_job_id      BIGINT,
+    syslog_status    TEXT CHECK (syslog_status IN ('configured','would_change','needs_review','failed','not_hikvision')),
+    syslog_server    TEXT,
+    syslog_checked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS ip_assets_last_seen_idx ON ip_assets (last_seen DESC);
+COMMENT ON TABLE ip_assets IS 'One row per IPv4 address ever observed: the authoritative network inventory.';
+COMMENT ON COLUMN ip_assets.alive IS 'Seen during the most recent reliable sweep of its /24.';
+COMMENT ON COLUMN ip_assets.os_guess IS 'Nmap -O TCP/IP fingerprint, accuracy-gated; not a proven OS.';
+COMMENT ON COLUMN ip_assets.syslog_status IS 'Hikvision syslog state after the last audit/apply job: configured|would_change|needs_review|failed|not_hikvision; NULL = never checked.';
+COMMENT ON COLUMN ip_assets.syslog_server IS 'Syslog receiver the camera was last confirmed (or attempted) to send to, as host:port.';
+
+-- Open ports / services per asset.
+CREATE TABLE IF NOT EXISTS asset_ports (
+    id         BIGSERIAL PRIMARY KEY,
+    asset_id   BIGINT NOT NULL REFERENCES ip_assets(id) ON DELETE CASCADE,
+    port       INT NOT NULL,
+    protocol   TEXT NOT NULL DEFAULT 'tcp',
+    state      TEXT,
+    service    TEXT,
+    product    TEXT,
+    version    TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (asset_id, port, protocol)
+);
+CREATE INDEX IF NOT EXISTS asset_ports_asset_idx ON asset_ports (asset_id);
+COMMENT ON TABLE asset_ports IS 'Ports observed open on an asset; superseded rows are updated in place.';
