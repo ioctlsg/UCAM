@@ -81,11 +81,13 @@ COMMENT ON COLUMN ip_assets.device_model IS 'Exact camera model from credentiale
 COMMENT ON COLUMN ip_assets.firmware_version IS 'Firmware version from ISAPI deviceInfo, e.g. V5.7.10 build 250417; firmware currency audits start here.';
 COMMENT ON COLUMN ip_assets.serial_number IS 'Serial number from ISAPI deviceInfo; for warranty/asset-register reconciliation.';
 COMMENT ON COLUMN ip_assets.device_checked_at IS 'When the credentialed read-only deviceInfo enrichment last succeeded.';
-COMMENT ON COLUMN ip_assets.camera_vendor IS 'Manual camera-vendor classification overriding Nmap auto-detection: hikvision|bosch|panasonic|none (=not a camera); NULL = auto-detect from scan data. Persists across re-scans.';
+COMMENT ON COLUMN ip_assets.camera_vendor IS 'Manual camera-vendor classification, chosen by the operator in the asset dropdown: hikvision|bosch|panasonic|none (=not a camera); NULL = not yet chosen (suggestions shown, but no ISAPI engine runs). UCAM never probes a camera with a vendor engine it has not been told to use. Persists across re-scans.';
 
 -- Controlled vocabulary for the per-asset vendor classification dropdown.
 -- The UI renders its options from this table, so onboarding a new vendor is
 -- one row plus an engine module in the worker, not a code change everywhere.
+-- An engine module owns every credentialed operation for its vendor:
+-- syslog configuration/audit today, NTP configuration planned next.
 CREATE TABLE IF NOT EXISTS camera_vendor_registry (
     code              TEXT PRIMARY KEY,
     display_name      TEXT NOT NULL,

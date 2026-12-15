@@ -13,19 +13,10 @@ from ..deps import audit, get_principal, require_scope
 
 router = APIRouter(prefix="/syslog", tags=["syslog"])
 
-# Mirror of the worker's camera-candidate heuristic (kept in sync deliberately:
-# the API needs the count for job.total before the worker picks the job up).
-# Manual classification wins; assets marked another vendor (or 'none') are excluded.
+# Mirror of the worker's rule: engines act only on assets the operator explicitly
+# classified as hikvision. (The API needs the count for job.total before pickup.)
 CANDIDATE_WHERE = """
-    alive AND ip <<= %s::cidr AND (
-        camera_vendor = 'hikvision'
-        OR (camera_vendor IS NULL AND (
-            vendor ILIKE '%%hik%%'
-            OR EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
-                       AND p.product ILIKE '%%hikvision%%')
-            OR (EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id AND p.port = 554)
-                AND EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
-                            AND p.port IN (80, 443, 8000))))))
+    alive AND ip <<= %s::cidr AND camera_vendor = 'hikvision'
 """
 
 

@@ -21,7 +21,7 @@ SORTABLE = {
     "os": "lower(a.os_guess)",
 }
 
-# Auto-detection heuristic: does the Nmap data alone suggest a Hikvision camera?
+# Scan-data suggestion only — a hint for the UI, never an instruction to probe.
 AUTO_HIK_EXPR = """(
     position('hik' in lower(coalesce(a.vendor, ''))) > 0
     OR EXISTS (SELECT 1 FROM asset_ports c1 WHERE c1.asset_id = a.id
@@ -31,12 +31,12 @@ AUTO_HIK_EXPR = """(
                     AND c3.port IN (80, 443, 8000)))
 )"""
 
-# An asset the user marked manually beats auto-detection; 'none' = "not a camera".
+# Suggestion from scan data only. Engines (enrich/audit/apply, later NTP) run ONLY
+# on assets the operator explicitly selected in the dropdown — see HIK_RESOLVED_EXPR.
 RTSP_EXPR = """EXISTS (SELECT 1 FROM asset_ports r WHERE r.asset_id = a.id AND r.port = 554)"""
 
-# Resolved: should the Hikvision ISAPI engine (enrich/audit/apply) touch this asset?
-# coalesce: NULL camera_vendor would make the comparison yield NULL, not FALSE.
-HIK_RESOLVED_EXPR = f"(coalesce(a.camera_vendor, '') = 'hikvision' OR (a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}))"
+# Engines (enrich/audit/apply, later NTP) run ONLY on the operator's explicit choice.
+HIK_RESOLVED_EXPR = "coalesce(a.camera_vendor, '') = 'hikvision'"
 
 SELECT_ASSETS = f"""
 SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
@@ -45,6 +45,7 @@ SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.hardware_version, a.device_type, a.device_checked_at,
        a.camera_vendor,
        {HIK_RESOLVED_EXPR} AS hik_candidate,
+       (a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}) AS hik_suggested,
        ({RTSP_EXPR} OR a.camera_vendor IS NOT NULL) AS camera_asset,
        COALESCE(
            string_agg(
@@ -123,6 +124,7 @@ def list_subnets(
                count(*) FILTER (WHERE a.alive) AS alive,
                count(*) FILTER (WHERE a.syslog_status = 'configured') AS syslog_configured,
                count(*) FILTER (WHERE {HIK_RESOLVED_EXPR}) AS camera_candidates,
+               count(*) FILTER (WHERE a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}) AS hik_suggested,
                count(*) FILTER (WHERE {RTSP_EXPR}) AS rtsp_cameras,
                count(*) FILTER (WHERE a.device_checked_at IS NOT NULL) AS cameras_enriched,
                min(a.first_seen) AS first_seen,
@@ -223,7 +225,7 @@ def list_vendors(principal: dict = Depends(require_scope("read"))):
 
 
 class VendorBody(BaseModel):
-    camera_vendor: str | None  # null = back to auto-detect; 'none' = not a camera
+    camera_vendor: str | None  # null = not chosen yet (suggestion only); 'none' = not a camera
 
 
 @router.patch("/{asset_id}")
@@ -245,7 +247,7 @@ def set_vendor(asset_id: int, body: VendorBody, principal: dict = Depends(requir
                 detail=f"Vendor '{v}' is planned but has no engine yet; classification unlocks when one ships",
             )
     execute("UPDATE ip_assets SET camera_vendor = %s WHERE id = %s", (v, asset_id))
-    audit(principal["actor"], "asset.vendor_set", asset["ip"], v or "auto")
+    audit(principal["actor"], "asset.vendor_set", asset["ip"], v or "unselected")
     return {"id": asset_id, "ip": asset["ip"], "camera_vendor": v}
 
 

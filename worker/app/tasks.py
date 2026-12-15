@@ -254,7 +254,7 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
 
     targets = query(
         "SELECT host(ip) AS ip FROM ip_assets WHERE alive AND ip <<= %s::cidr"
-        " AND (camera_vendor IS NULL OR camera_vendor = 'hikvision') ORDER BY ip",
+        " AND camera_vendor = 'hikvision' ORDER BY ip",
         (job["subnet"],),
     )
     endpoint_label = f"{ep_host}:{job['ep_port']}"
@@ -320,20 +320,12 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
     log.info("hik %s job %s %s over %d targets", job["mode"], job_id, status, done)
 
 
-# assets the Hikvision ISAPI engines may touch: manually classified as Hikvision,
-# or unclassified and matching Nmap's camera heuristics. Assets classified as
-# another vendor (or 'none') are never probed with Hikvision logic.
-# (Mirrored in routers/assets.py HIK_RESOLVED_EXPR and routers/syslog.py.)
+# Assets the Hikvision ISAPI engines may touch: ONLY those the operator explicitly
+# classified as hikvision in the dropdown. Scan heuristics merely suggest (UI);
+# an engine never runs against an asset that was not chosen for it.
+# (Mirrored in routers/syslog.py; routers/assets.py exposes the same predicate.)
 CANDIDATE_WHERE = """
-    alive AND ip <<= %s::cidr AND (
-        camera_vendor = 'hikvision'
-        OR (camera_vendor IS NULL AND (
-            vendor ILIKE '%%hik%%'
-            OR EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
-                       AND p.product ILIKE '%%hikvision%%')
-            OR (EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id AND p.port = 554)
-                AND EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
-                            AND p.port IN (80, 443, 8000))))))
+    alive AND ip <<= %s::cidr AND camera_vendor = 'hikvision'
 """
 
 

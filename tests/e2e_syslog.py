@@ -1,4 +1,9 @@
-"""UCAM syslog E2E: gate lock/unlock, audit, apply, badges — against mock cameras.
+"""UCAM E2E: vendor selection drives everything — engines stay idle until the
+operator explicitly classifies an asset; then gate lock/unlock, audit, apply,
+enrichment, badges — all against mock cameras.
+
+Core regression this suite guards: scan heuristics only SUGGEST. No ISAPI engine
+enrich / audit / apply ever touches an asset the operator has not selected.
 
 Run from the repo root with the test overlay up:
     docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build
@@ -90,8 +95,9 @@ def main():
     assert all(cams.values()) and syslog_ip, "container IPs missing — is the test overlay up?"
     subnet = ".".join(cams["cam1"].split(".")[:3]) + ".0/24"
 
-    # seed the inventory with the mock cameras as alive assets
-    # (first clear stale rows from earlier runs on this docker subnet)
+    # seed the inventory with the mock cameras as alive, UNCLASSIFIED assets
+    # (strong Hik scan signals on purpose: vendor string, RTSP + web ports.
+    #  None of it may activate an engine until the operator selects a vendor.)
     psql(
         "DELETE FROM ip_assets WHERE ip <<= '172.20.0.0/24';"
         "INSERT INTO ip_assets (ip, alive, vendor) VALUES "
@@ -100,34 +106,69 @@ def main():
         f"('{cams['noauth']}', TRUE, 'Hangzhou Hikvision Technology'),"
         f"('{cams['axis']}', TRUE, 'AXIS Communications')"
         " ON CONFLICT (ip) DO UPDATE SET alive = TRUE, vendor = EXCLUDED.vendor,"
-        " syslog_status = NULL, syslog_server = NULL, device_model = NULL,"
-        " firmware_version = NULL, serial_number = NULL, device_checked_at = NULL;"
+        " camera_vendor = NULL, syslog_status = NULL, syslog_server = NULL,"
+        " device_model = NULL, firmware_version = NULL, serial_number = NULL,"
+        " device_checked_at = NULL;"
+        + "".join(
+            f"INSERT INTO asset_ports (asset_id, port, protocol, state) "
+            f"SELECT id, {p}, 'tcp', 'open' FROM ip_assets WHERE ip = '{ip}'"
+            " ON CONFLICT (asset_id, port, protocol) DO NOTHING;"
+            for ip in cams.values() for p in (554, 80)
+        )
     )
 
+    def assets():
+        _, page = api("GET", f"/assets?subnet={subnet}", tok)
+        return {a["ip"]: a for a in page["items"]}
+
+    def run_job(mode, **extra):
+        _, job = api("POST", "/syslog/jobs", tok, json={
+            "subnet": subnet, "mode": mode,
+            "camera_username": "admin", "camera_password": "whatever", **extra,
+        })
+        job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
+                                     and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
+        _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+        return job, detail
+
+    # --- THE core rule: strong Hik scan signals, no selection -> engine idle ---
+    by_ip = assets()
+    check("unclassified asset is SUGGESTED but not a candidate",
+          by_ip[cams["cam1"]]["hik_suggested"] is True
+          and by_ip[cams["cam1"]]["hik_candidate"] is False,
+          json.dumps({k: (v["hik_suggested"], v["hik_candidate"]) for k, v in by_ip.items()}))
+    job, detail = run_job("deviceinfo")
+    check("enrich job probes NOTHING while nothing is selected",
+          job["status"] == "completed" and job["total"] == 0 and len(detail["results"]) == 0,
+          json.dumps(job))
+
+    # --- operator selects Hikvision for three assets (dropdown PATCH) ---
+    for key in ("cam1", "cam2", "noauth"):
+        api("PATCH", f"/assets/{by_ip[cams[key]]['id']}", tok, json={"camera_vendor": "hikvision"})
+    by_ip = assets()
+    check("explicit selection activates the engine (candidate)",
+          by_ip[cams["cam1"]]["hik_candidate"] is True
+          and by_ip[cams["cam1"]]["hik_suggested"] is False)
+
     # --- enrichment: read-only ISAPI identity pull, works with NO syslog gate ---
-    _, job = api("POST", "/syslog/jobs", tok,
-                 json={"subnet": subnet, "mode": "deviceinfo",
-                       "camera_username": "admin", "camera_password": "whatever"})
-    job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
-                                 and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
-    check("enrich job runs without syslog verification", job and job["status"] == "completed", json.dumps(job))
-    check("enrich targeted only camera candidates (3, not the Axis)", job and job["total"] == 3, str(job and job["total"]))
-    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+    job, detail = run_job("deviceinfo")
+    check("enrich job runs without syslog verification", job["status"] == "completed", json.dumps(job))
+    check("enrich targets exactly the selected assets (3)", job["total"] == 3, str(job["total"]))
     st = {r["ip"]: r["status"] for r in detail["results"]}
     check("hik cams enriched", st.get(cams["cam1"]) == "Enriched" and st.get(cams["cam2"]) == "Enriched", json.dumps(st))
     check("auth-fail cam cannot be enriched", st.get(cams["noauth"]) == "AuthenticationFailed")
-    _, page = api("GET", f"/assets?subnet={subnet}", tok)
-    by_ip = {a["ip"]: a for a in page["items"]}
+    check("unselected asset absent from results", cams["axis"] not in st, json.dumps(st))
+    by_ip = assets()
     check("asset carries ISAPI identity",
           by_ip[cams["cam1"]]["device_model"] == "DS-2CD2132F-IS"
           and by_ip[cams["cam1"]]["firmware_version"] == "V5.7.0"
           and by_ip[cams["cam1"]]["serial_number"] == "MOCK-0001",
           json.dumps({k: by_ip[k]["device_model"] for k in by_ip}))
-    check("nmap-only assets flagged as candidates", by_ip[cams["cam1"]]["hik_candidate"] is True)
-    check("axis not a candidate (no hik signals in nmap data)", by_ip[cams["axis"]]["hik_candidate"] is False)
     _, snets = api("GET", "/assets/subnets", tok)
     sn = next(s for s in snets["items"] if s["subnet"] == subnet)
-    check("subnet rollup counts candidates/enriched", sn["camera_candidates"] == 3 and sn["cameras_enriched"] == 2, json.dumps(sn))
+    check("subnet rollup counts selected/enriched + suggestions",
+          sn["camera_candidates"] == 3 and sn["cameras_enriched"] == 2 and sn["hik_suggested"] == 1,
+          json.dumps(sn))
     r = requests.get(BASE + "/assets/export", headers={"Authorization": "Bearer " + tok}, timeout=30)
     check("CSV export carries firmware columns", "firmware_version" in r.text and "V5.7.0" in r.text)
 
@@ -147,7 +188,6 @@ def main():
     msgs = requests.get("http://localhost:8081/messages", timeout=10).json()
     tokens = re.findall(r"token=([0-9a-f]+)", " ".join(msgs))
     check("tokened test message reached receiver", len(tokens) == 1, str(msgs))
-    real_token = tokens[-1]
 
     # --- wrong token: locked out and must re-test ---
     code, _ = api("POST", "/syslog/endpoint/confirm", tok, expect=(403, 409), json={"token": "deadbe"})
@@ -164,18 +204,16 @@ def main():
     _, ep = api("POST", "/syslog/endpoint/confirm", tok, json={"token": real_token})
     check("correct token unlocks gate", ep["gate"]["verified"] is True)
 
-    # --- audit: read-only classification ---
-    _, job = api("POST", "/syslog/jobs", tok,
-                 json={"subnet": subnet, "mode": "audit", "camera_username": "admin", "camera_password": "whatever"})
-    job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
-                                 and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
-    check("audit job completed", job and job["status"] == "completed")
-    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+    # --- operator also mis-classifies the Axis as Hikvision: the engine must
+    #     politely decline (NotHikvision) rather than write garbage into it ---
+    api("PATCH", f"/assets/{by_ip[cams['axis']]['id']}", tok, json={"camera_vendor": "hikvision"})
+    job, detail = run_job("audit")
+    check("audit job completed", job["status"] == "completed")
     st = {r["ip"]: r["status"] for r in detail["results"]}
     check("hik cams audited as WouldChange", st.get(cams["cam1"]) == "WouldChange" and st.get(cams["cam2"]) == "WouldChange", json.dumps(st))
-    check("axis cam is NotHikvision", st.get(cams["axis"]) == "NotHikvision")
+    check("wrongly-classified Axis declines as NotHikvision", st.get(cams["axis"]) == "NotHikvision")
     check("auth-fail cam flagged", st.get(cams["noauth"]) == "AuthenticationFailed")
-    check("would_change count correct", detail["would_change"] == 2, str(detail))
+    check("would_change count correct", detail["would_change"] == 2, str(detail["would_change"]))
 
     # --- apply requires typed APPLY ---
     code, _ = api("POST", "/syslog/jobs", tok, expect=(422,),
@@ -183,14 +221,8 @@ def main():
     check("apply without typed APPLY rejected", code == 422)
 
     # --- apply: writes + read-back verify ---
-    _, job = api("POST", "/syslog/jobs", tok, json={
-        "subnet": subnet, "mode": "apply", "confirm": "APPLY",
-        "camera_username": "admin", "camera_password": "whatever",
-    })
-    job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
-                                 and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
-    check("apply job completed", job and job["status"] == "completed", json.dumps(job))
-    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+    job, detail = run_job("apply", confirm="APPLY")
+    check("apply job completed", job["status"] == "completed", json.dumps(job))
     st = {r["ip"]: r["status"] for r in detail["results"]}
     check("hik cams ConfiguredVerified", st.get(cams["cam1"]) == "ConfiguredVerified" and st.get(cams["cam2"]) == "ConfiguredVerified", json.dumps(st))
     s1 = mock_state("ucam-mock-cam1-1")["logServer"]
@@ -204,51 +236,48 @@ def main():
     r = requests.get(BASE + "/assets/export", headers={"Authorization": "Bearer " + tok}, timeout=30)
     check("CSV export carries syslog columns", "syslog_status" in r.text and "configured" in r.text)
 
-    # --- re-audit shows AlreadyConfigured, and the mock received nothing more ---
-    _, job = api("POST", "/syslog/jobs", tok, json={"subnet": subnet, "mode": "audit", "camera_username": "admin", "camera_password": "whatever"})
-    job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
-                                 and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
-    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+    # --- re-audit shows AlreadyConfigured ---
+    job, detail = run_job("audit")
     st = {r["ip"]: r["status"] for r in detail["results"]}
     check("re-audit sees AlreadyConfigured", st.get(cams["cam1"]) == "AlreadyConfigured", json.dumps(st))
 
-    # --- vendor classification dropdown: registry, override, engine gating ---
+    # --- vendor dropdown: registry, planned vendors, de-classification ---
     _, vend = api("GET", "/assets/vendors", tok)
     vmap = {v["code"]: v for v in vend}
     check("registry has hikvision live and bosch/panasonic planned",
           vmap["hikvision"]["engine"] == "hik_isapi"
           and vmap["bosch"]["engine"] is None and vmap["panasonic"]["engine"] is None)
 
-    # give the Axis camera an RTSP port: it must surface as a camera asset, never a hik candidate
-    psql("INSERT INTO asset_ports (asset_id, port, protocol, state) "
-         f"SELECT id, 554, 'tcp', 'open' FROM ip_assets WHERE ip = '{cams['axis']}'"
-         " ON CONFLICT (asset_id, port, protocol) DO NOTHING;")
-    _, page = api("GET", f"/assets?subnet={subnet}", tok)
-    by_ip = {a["ip"]: a for a in page["items"]}
-    check("RTSP port surfaces dropdown-eligible camera asset",
-          by_ip[cams["axis"]]["camera_asset"] is True
-          and by_ip[cams["axis"]]["hik_candidate"] is False)
-
     code, _ = api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, expect=(422,),
                   json={"camera_vendor": "bosch"})
     check("planned vendor cannot be assigned yet (422)", code == 422)
 
-    _, _r = api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, json={"camera_vendor": "none"})
-    _, page = api("GET", f"/assets?subnet={subnet}", tok)
-    by_ip = {a["ip"]: a for a in page["items"]}
-    check("'not a camera' overrides the auto Hikvision guess", by_ip[cams["cam1"]]["hik_candidate"] is False)
-    _, job = api("POST", "/syslog/jobs", tok,
-                 json={"subnet": subnet, "mode": "deviceinfo", "camera_username": "admin", "camera_password": "x"})
-    job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
-                                 and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
-    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
-    probed = {r["ip"] for r in detail["results"]}
-    check("classified-out asset is not probed", cams["cam1"] not in probed and job["total"] == 2, json.dumps(job))
+    # operator corrects the Axis mistake: RTSP port keeps it a camera asset,
+    # 'not a camera' silences every engine for it
+    psql("INSERT INTO asset_ports (asset_id, port, protocol, state) "
+         f"SELECT id, 554, 'tcp', 'open' FROM ip_assets WHERE ip = '{cams['axis']}'"
+         " ON CONFLICT (asset_id, port, protocol) DO NOTHING;")
+    api("PATCH", f"/assets/{by_ip[cams['axis']]['id']}", tok, json={"camera_vendor": "none"})
+    by_ip = assets()
+    check("'not a camera' keeps RTSP camera-asset display but kills the candidate flag",
+          by_ip[cams["axis"]]["camera_asset"] is True
+          and by_ip[cams["axis"]]["hik_candidate"] is False)
 
+    # de-select cam1 entirely: scan still *suggests* Hikvision, engine must not probe
     api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, json={"camera_vendor": None})
-    _, page = api("GET", f"/assets?subnet={subnet}", tok)
-    by_ip = {a["ip"]: a for a in page["items"]}
-    check("back to auto: Hikvision candidate again", by_ip[cams["cam1"]]["hik_candidate"] is True)
+    by_ip = assets()
+    check("de-selected asset is suggested again, never a candidate",
+          by_ip[cams["cam1"]]["hik_suggested"] is True
+          and by_ip[cams["cam1"]]["hik_candidate"] is False)
+    job, detail = run_job("deviceinfo")
+    probed = {r["ip"] for r in detail["results"]}
+    check("de-selected asset is never probed despite strong scan signals",
+          cams["cam1"] not in probed and job["total"] == 2, json.dumps({"probed": sorted(probed), "total": job["total"]}))
+
+    # re-select: engine activates again (choice persists across jobs)
+    api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, json={"camera_vendor": "hikvision"})
+    by_ip = assets()
+    check("re-selection reactivates the vendor engine", by_ip[cams["cam1"]]["hik_candidate"] is True)
 
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})

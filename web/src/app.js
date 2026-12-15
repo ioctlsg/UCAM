@@ -402,7 +402,7 @@ async function ensureVendors() {
 }
 
 function vendorOptions(a) {
-  const opts = [`<option value="">Auto — ${a.hik_candidate ? "looks Hikvision" : "camera (RTSP)"}</option>`];
+  const opts = ['<option value="">— Select vendor… —</option>'];
   for (const v of vendorList || []) {
     const dis = v.engine ? "" : " disabled";
     const suffix = v.engine ? "" : " (planned)";
@@ -416,13 +416,18 @@ function cameraCellAsset(a) {
   const identity = a.device_model
     ? `<div class="small"><span class="strong">${a.device_model}</span>${a.firmware_version ? " · fw " + a.firmware_version : ""}</div>`
     : "";
-  if (!a.camera_asset && !a.hik_candidate) return identity;
-  const hint = !a.camera_vendor && a.hik_candidate ? ' style="border-color: var(--run)"' : "";
+  if (!a.camera_asset && !a.hik_suggested) return identity;
+  const hint = a.hik_suggested && !a.camera_vendor ? ' style="border-color: var(--run)"' : "";
+  const suggest = a.hik_suggested && !a.camera_vendor
+    ? '<div class="small" style="color:var(--run)">scan suggests: Hikvision — select to enable its API</div>'
+    : "";
   const title =
-    "Camera vendor classification. Auto = judged from scan data (Hikvision vendor / ISAPI banner / RTSP + web ports). " +
-    "Manual choice persists across re-scans and decides which engines may probe this asset; 'Not a camera' silences it.";
+    "Which camera API should UCAM use for this asset? Selecting a vendor activates that vendor's " +
+    "engine (syslog configuration/audit, enrichment — and NTP once available). UCAM never calls a " +
+    "vendor API for an asset you have not selected. 'Not a camera' silences it.";
   return (
-    `<select class="vendor-select small" data-id="${a.id}"${hint} title="${title}">${vendorOptions(a)}</select>` + identity
+    `<select class="vendor-select small" data-id="${a.id}"${hint} title="${title}">${vendorOptions(a)}</select>` +
+    suggest + identity
   );
 }
 
@@ -444,17 +449,22 @@ function bindVendorSelects(scope) {
 }
 
 function cameraCell(s) {
-  const cand = s.camera_candidates || 0, done = s.cameras_enriched || 0, rtsp = s.rtsp_cameras || 0;
-  if (!cand && !done && !rtsp) return '<span class="badge na">—</span>';
+  const sel = s.camera_candidates || 0, done = s.cameras_enriched || 0;
+  const sugg = s.hik_suggested || 0, rtsp = s.rtsp_cameras || 0;
+  if (!sel && !done && !sugg && !rtsp) return '<span class="badge na">—</span>';
   const parts = [];
   if (done) parts.push(`<span class="badge ok" title="camera identity (model/firmware/serial) pulled via ISAPI">${done} enriched</span>`);
-  if (cand > done)
+  if (sel > done)
     parts.push(
-      `<span class="badge run" title="Hikvision candidates here (auto-detected or manually classified). Provide camera credentials once and UCAM reads model, firmware version and serial over ISAPI — read-only, nothing is written to the cameras.">` +
-      `${cand - done} hik candidate${cand - done > 1 ? "s" : ""}</span>` +
+      `<span class="badge ok" title="${sel} asset(s) you classified Hikvision — their vendor API is active. Provide camera credentials once and UCAM reads model, firmware version and serial over ISAPI — read-only, nothing is written.">` +
+      `${sel} hikvision selected</span>` +
       `<button class="ghost hik-btn" data-mode="deviceinfo">Enrich ⌕</button>`
     );
-  if (rtsp) parts.push(`<span class="badge na" title="assets with RTSP port 554 open — classify them via the dropdown in the asset list">${rtsp} RTSP</span>`);
+  if (sugg)
+    parts.push(
+      `<span class="badge run" title="Scan data suggests ${sugg} Hikvision camera(s) here, but no vendor has been selected yet — open the asset list and choose the vendor to activate its API.">${sugg} possible Hik — choose vendor</span>`
+    );
+  if (rtsp) parts.push(`<span class="badge na" title="assets with RTSP port 554 open — select a vendor in the asset list to activate camera APIs">${rtsp} RTSP</span>`);
   return parts.join(" ");
 }
 
