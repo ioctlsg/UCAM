@@ -170,6 +170,7 @@ async function refreshSubnets() {
 }
 
 async function refreshAssets() {
+  await ensureVendors();
   try {
     const sub = subnetFilter ? "&subnet=" + encodeURIComponent(subnetFilter) : "";
     const data = await api(
@@ -192,6 +193,7 @@ async function refreshAssets() {
       </tr>`
       )
       .join("");
+    bindVendorSelects(tbody);
     const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
     $("#page-info").textContent = `${data.total} assets — page ${page + 1} / ${pages}`;
     setArrows("#assets-table", { key: sort, dir });
@@ -385,27 +387,75 @@ function syslogBadge(status, server) {
   return `<span class="badge ${cls}" title="${server || ""}">${status.replace(/_/g, " ")}</span>`;
 }
 
-/* Camera columns: Nmap flags candidates; enrichment (read-only ISAPI) fills identity. */
+/* Camera columns: Nmap flags RTSP camera assets; a vendor dropdown classifies them;
+   enrichment (read-only ISAPI) fills identity for those resolved as Hikvision. */
+let vendorList = null; // registry rows, fetched once after login
+
+async function ensureVendors() {
+  if (vendorList) return vendorList;
+  try {
+    vendorList = await api("/assets/vendors");
+  } catch (err) {
+    vendorList = [];
+  }
+  return vendorList;
+}
+
+function vendorOptions(a) {
+  const opts = [`<option value="">Auto — ${a.hik_candidate ? "looks Hikvision" : "camera (RTSP)"}</option>`];
+  for (const v of vendorList || []) {
+    const dis = v.engine ? "" : " disabled";
+    const suffix = v.engine ? "" : " (planned)";
+    opts.push(`<option value="${v.code}"${dis}${a.camera_vendor === v.code ? " selected" : ""}>${v.display_name}${suffix}</option>`);
+  }
+  opts.push(`<option value="none"${a.camera_vendor === "none" ? " selected" : ""}>Not a camera</option>`);
+  return opts.join("");
+}
+
+function cameraCellAsset(a) {
+  const identity = a.device_model
+    ? `<div class="small"><span class="strong">${a.device_model}</span>${a.firmware_version ? " · fw " + a.firmware_version : ""}</div>`
+    : "";
+  if (!a.camera_asset && !a.hik_candidate) return identity;
+  const hint = !a.camera_vendor && a.hik_candidate ? ' style="border-color: var(--run)"' : "";
+  const title =
+    "Camera vendor classification. Auto = judged from scan data (Hikvision vendor / ISAPI banner / RTSP + web ports). " +
+    "Manual choice persists across re-scans and decides which engines may probe this asset; 'Not a camera' silences it.";
+  return (
+    `<select class="vendor-select small" data-id="${a.id}"${hint} title="${title}">${vendorOptions(a)}</select>` + identity
+  );
+}
+
+function bindVendorSelects(scope) {
+  scope.querySelectorAll(".vendor-select").forEach((sel) =>
+    sel.addEventListener("change", async () => {
+      try {
+        await api(`/assets/${sel.dataset.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ camera_vendor: sel.value || null }),
+        });
+        refreshAssets();
+      } catch (err) {
+        alert("Could not set vendor: " + err.message);
+        refreshAssets();
+      }
+    })
+  );
+}
+
 function cameraCell(s) {
-  const cand = s.camera_candidates || 0, done = s.cameras_enriched || 0;
-  if (!cand && !done) return '<span class="badge na">—</span>';
+  const cand = s.camera_candidates || 0, done = s.cameras_enriched || 0, rtsp = s.rtsp_cameras || 0;
+  if (!cand && !done && !rtsp) return '<span class="badge na">—</span>';
   const parts = [];
   if (done) parts.push(`<span class="badge ok" title="camera identity (model/firmware/serial) pulled via ISAPI">${done} enriched</span>`);
   if (cand > done)
     parts.push(
-      `<span class="badge run" title="Nmap suggests ${cand} camera(s) here (Hikvision vendor, ISAPI banner, or RTSP+web ports). Provide camera credentials once and UCAM reads model, firmware version and serial over ISAPI — read-only, nothing is written to the cameras.">` +
-      `${cand - done} candidate${cand - done > 1 ? "s" : ""}</span>` +
+      `<span class="badge run" title="Hikvision candidates here (auto-detected or manually classified). Provide camera credentials once and UCAM reads model, firmware version and serial over ISAPI — read-only, nothing is written to the cameras.">` +
+      `${cand - done} hik candidate${cand - done > 1 ? "s" : ""}</span>` +
       `<button class="ghost hik-btn" data-mode="deviceinfo">Enrich ⌕</button>`
     );
+  if (rtsp) parts.push(`<span class="badge na" title="assets with RTSP port 554 open — classify them via the dropdown in the asset list">${rtsp} RTSP</span>`);
   return parts.join(" ");
-}
-
-function cameraCellAsset(a) {
-  if (a.device_model)
-    return `<span class="small"><span class="strong">${a.device_model}</span>${a.firmware_version ? " · fw " + a.firmware_version : ""}</span>`;
-  if (a.hik_candidate)
-    return '<span class="badge run" title="Likely Hikvision (vendor / banner / RTSP+web ports). Run Enrich from the subnet view with camera credentials to pull the exact model, firmware and serial — read only.">Hikvision?</span>';
-  return "";
 }
 
 async function refreshGate() {

@@ -56,21 +56,27 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
 ## The workflow UCAM adds
 
 ```
- 1. SCAN        Nmap finds your assets, including cameras, per /24. Assets that look like
-                Hikvision cameras (Hikvision MAC vendor, a `hikvision http server` banner,
-                or RTSP + web/SDK ports) are highlighted as candidates: "Hikvision?"
- 2. ENRICH      Optional, needs no syslog verification (it only reads): give the camera
-                username/password once per subnet run and UCAM pulls each candidate's exact
-                model, firmware version, hardware version and serial over ISAPI. The row goes
-                from "Hikvision?" to "DS-2CD2132F-IS · fw V5.7.10", serial included for your
-                asset register. Wrong credentials simply report AuthenticationFailed.
- 3. PROVE       Configure the syslog receiver (e.g. Kiwi at 172.20.47.29:1468 TCP) and run
+ 1. SCAN        Nmap finds your assets, including cameras, per /24. Anything with RTSP
+                (port 554) open — or a Hikvision MAC vendor / `hikvision http server`
+                banner — is treated as a camera asset and gets a vendor dropdown.
+ 2. CLASSIFY    The Camera column dropdown classifies each camera asset: Auto (judged from
+                scan data: "looks Hikvision" vs "camera (RTSP)"), Hikvision, Bosch (planned),
+                Panasonic (planned), or Not a camera. The registry-driven list grows as
+                engines ship; a manual classification persists across re-scans and decides
+                which engines may probe the asset — never guess-probe a Bosch with Hikvision logic.
+ 3. ENRICH      Optional, needs no syslog verification (it only reads): give the camera
+                username/password once per subnet run and UCAM pulls each Hikvision
+                candidate's exact model, firmware version, hardware version and serial over
+                ISAPI. The row goes from "looks Hikvision" to "DS-2CD2132F-IS · fw V5.7.10",
+                serial included for your asset register. Wrong credentials simply report
+                AuthenticationFailed.
+ 4. PROVE       Configure the syslog receiver (e.g. Kiwi at 172.20.47.29:1468 TCP) and run
                 a test. UCAM sends a message carrying a one-time token. The token is NOT
                 shown in the UI — you read it back from the receiver to unlock the gate.
- 4. APPLY       Only now do "Audit subnet" / "Apply to subnet" buttons appear. A run walks
+ 5. APPLY       Only now do "Audit subnet" / "Apply to subnet" buttons appear. A run walks
                 the alive assets of a /24, recognizes Hikvision cameras over ISAPI, and
                 (in apply mode) sets their syslog server with read-back verification.
- 5. TRACK       Every asset carries its syslog badge (configured / needs change / failed / not
+ 6. TRACK       Every asset carries its syslog badge (configured / needs change / failed / not
                 a Hik camera) plus enriched camera identity in the inventory, subnet rollups,
                 filters, and CSV export.
 ```
@@ -166,6 +172,8 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` | Discovery jobs |
 | GET | `/api/assets?q=&alive=&syslog=&subnet=&sort=&dir=` | Inventory search (`syslog`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`not_hikvision`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
+| GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
+| PATCH | `/api/assets/{id}` | `{"camera_vendor": "hikvision" | "none" | null}` — manual classification (audited); planned vendors are rejected until their engine ships |
 | GET/PUT | `/api/syslog/endpoint` | Read / replace receiver (replacing re-locks the gate) |
 | POST | `/api/syslog/endpoint/test` | Send tokened TCP test message |
 | POST | `/api/syslog/endpoint/confirm` | `{"token": "…"}` — unlock with the token seen on the receiver |
@@ -195,6 +203,9 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 - **Docker Desktop for Windows:** raw sockets are limited; discovery falls back to TCP connect
   (and `-O` is skipped). Deploy on a Linux host for real /16 discovery.
 - Hikvision models only for writes (deliberate); Axis and others are classified, not touched.
+  Bosch and Panasonic are registered as **planned** vendors: they appear in the classification
+  dropdown (disabled) and in the schema vocabulary, awaiting their own engines (their cameras
+  don't speak Hikvision ISAPI) — that's the next investigation phase.
 - Syslog *transport* is not switched (validated camera schemas have no such field — same
   finding as the original PowerShell tool); cameras set to UDP keep their transport selector.
 - Single-admin auth + scoped tokens; no multi-user RBAC yet.

@@ -139,6 +139,8 @@ tr.clickable { cursor: pointer; }
 .rowactions button { padding: 4px 10px; font-size: 0.82rem; margin-right: 6px; }
 .card-title { margin: 14px 14px 6px; }
 
+.vendor-select { padding: 4px 8px; font-size: 0.82rem; max-width: 190px; }
+
 /* Hikvision run dialog */
 .modal {
   position: fixed;

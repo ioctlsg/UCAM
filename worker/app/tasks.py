@@ -253,7 +253,8 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
     ep_host = query("SELECT host(host) AS h FROM syslog_endpoints WHERE id = %s", (job["endpoint_id"],), one=True)["h"]
 
     targets = query(
-        "SELECT host(ip) AS ip FROM ip_assets WHERE alive AND ip <<= %s::cidr ORDER BY ip",
+        "SELECT host(ip) AS ip FROM ip_assets WHERE alive AND ip <<= %s::cidr"
+        " AND (camera_vendor IS NULL OR camera_vendor = 'hikvision') ORDER BY ip",
         (job["subnet"],),
     )
     endpoint_label = f"{ep_host}:{job['ep_port']}"
@@ -319,18 +320,20 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
     log.info("hik %s job %s %s over %d targets", job["mode"], job_id, status, done)
 
 
-# assets Nmap data suggests are cameras worth a credentialed look:
-# Hikvision MAC vendor, an ISAPI/HTTP banner naming Hikvision, or the classic
-# RTSP + web/SDK-port combination.
+# assets the Hikvision ISAPI engines may touch: manually classified as Hikvision,
+# or unclassified and matching Nmap's camera heuristics. Assets classified as
+# another vendor (or 'none') are never probed with Hikvision logic.
+# (Mirrored in routers/assets.py HIK_RESOLVED_EXPR and routers/syslog.py.)
 CANDIDATE_WHERE = """
     alive AND ip <<= %s::cidr AND (
-        vendor ILIKE '%%hik%%'
-        OR EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
-                   AND p.product ILIKE '%%hikvision%%')
-        OR (EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id AND p.port = 554)
-            AND EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
-                        AND p.port IN (80, 443, 8000)))
-    )
+        camera_vendor = 'hikvision'
+        OR (camera_vendor IS NULL AND (
+            vendor ILIKE '%%hik%%'
+            OR EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
+                       AND p.product ILIKE '%%hikvision%%')
+            OR (EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id AND p.port = 554)
+                AND EXISTS (SELECT 1 FROM asset_ports p WHERE p.asset_id = ip_assets.id
+                            AND p.port IN (80, 443, 8000))))))
 """
 
 

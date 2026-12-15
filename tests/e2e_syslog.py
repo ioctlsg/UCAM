@@ -70,6 +70,10 @@ def wait_for(fn, timeout=60, every=2):
 
 
 def main():
+    # reset mock devices/receiver so every run starts from factory state
+    sh(COMPOSE + ["restart", "mock-cam1", "mock-cam2", "mock-cam3-axis", "mock-cam4-authfail", "mock-syslog"])
+    time.sleep(5)
+
     # --- login ---
     _, me = api("POST", "/auth/login", json={"username": "admin", "password": "admin"})
     tok = me["access_token"]
@@ -208,6 +212,44 @@ def main():
     st = {r["ip"]: r["status"] for r in detail["results"]}
     check("re-audit sees AlreadyConfigured", st.get(cams["cam1"]) == "AlreadyConfigured", json.dumps(st))
 
+    # --- vendor classification dropdown: registry, override, engine gating ---
+    _, vend = api("GET", "/assets/vendors", tok)
+    vmap = {v["code"]: v for v in vend}
+    check("registry has hikvision live and bosch/panasonic planned",
+          vmap["hikvision"]["engine"] == "hik_isapi"
+          and vmap["bosch"]["engine"] is None and vmap["panasonic"]["engine"] is None)
+
+    # give the Axis camera an RTSP port: it must surface as a camera asset, never a hik candidate
+    psql("INSERT INTO asset_ports (asset_id, port, protocol, state) "
+         f"SELECT id, 554, 'tcp', 'open' FROM ip_assets WHERE ip = '{cams['axis']}'"
+         " ON CONFLICT (asset_id, port, protocol) DO NOTHING;")
+    _, page = api("GET", f"/assets?subnet={subnet}", tok)
+    by_ip = {a["ip"]: a for a in page["items"]}
+    check("RTSP port surfaces dropdown-eligible camera asset",
+          by_ip[cams["axis"]]["camera_asset"] is True
+          and by_ip[cams["axis"]]["hik_candidate"] is False)
+
+    code, _ = api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, expect=(422,),
+                  json={"camera_vendor": "bosch"})
+    check("planned vendor cannot be assigned yet (422)", code == 422)
+
+    _, _r = api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, json={"camera_vendor": "none"})
+    _, page = api("GET", f"/assets?subnet={subnet}", tok)
+    by_ip = {a["ip"]: a for a in page["items"]}
+    check("'not a camera' overrides the auto Hikvision guess", by_ip[cams["cam1"]]["hik_candidate"] is False)
+    _, job = api("POST", "/syslog/jobs", tok,
+                 json={"subnet": subnet, "mode": "deviceinfo", "camera_username": "admin", "camera_password": "x"})
+    job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
+                                 and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
+    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+    probed = {r["ip"] for r in detail["results"]}
+    check("classified-out asset is not probed", cams["cam1"] not in probed and job["total"] == 2, json.dumps(job))
+
+    api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, json={"camera_vendor": None})
+    _, page = api("GET", f"/assets?subnet={subnet}", tok)
+    by_ip = {a["ip"]: a for a in page["items"]}
+    check("back to auto: Hikvision candidate again", by_ip[cams["cam1"]]["hik_candidate"] is True)
+
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})
     agent_tok = t["token"]
@@ -224,7 +266,8 @@ def main():
 
     # --- audit ledger recorded the journey ---
     rows = psql("SELECT action FROM action_audit ORDER BY id")
-    for action in ("syslog.endpoint.set", "syslog.test", "syslog.confirm", "hik.audit", "hik.apply", "token.create"):
+    for action in ("syslog.endpoint.set", "syslog.test", "syslog.confirm", "hik.audit", "hik.apply",
+                   "token.create", "asset.vendor_set"):
         check(f"audit ledger has {action}", action in rows)
 
     print()

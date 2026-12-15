@@ -4,9 +4,10 @@ import io
 import ipaddress
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel
 
-from ..db import query
-from ..deps import require_scope
+from ..db import execute, query
+from ..deps import audit, require_scope
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 
@@ -20,8 +21,8 @@ SORTABLE = {
     "os": "lower(a.os_guess)",
 }
 
-# Per-asset boolean: does the Nmap data suggest a camera worth credentialed enrichment?
-CANDIDATE_EXPR = """(
+# Auto-detection heuristic: does the Nmap data alone suggest a Hikvision camera?
+AUTO_HIK_EXPR = """(
     position('hik' in lower(coalesce(a.vendor, ''))) > 0
     OR EXISTS (SELECT 1 FROM asset_ports c1 WHERE c1.asset_id = a.id
                AND position('hikvision' in lower(coalesce(c1.product, ''))) > 0)
@@ -30,12 +31,21 @@ CANDIDATE_EXPR = """(
                     AND c3.port IN (80, 443, 8000)))
 )"""
 
+# An asset the user marked manually beats auto-detection; 'none' = "not a camera".
+RTSP_EXPR = """EXISTS (SELECT 1 FROM asset_ports r WHERE r.asset_id = a.id AND r.port = 554)"""
+
+# Resolved: should the Hikvision ISAPI engine (enrich/audit/apply) touch this asset?
+# coalesce: NULL camera_vendor would make the comparison yield NULL, not FALSE.
+HIK_RESOLVED_EXPR = f"(coalesce(a.camera_vendor, '') = 'hikvision' OR (a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}))"
+
 SELECT_ASSETS = f"""
 SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.alive, a.syslog_status, a.syslog_server, a.first_seen, a.last_seen,
        a.device_model, a.firmware_version, a.firmware_release_date, a.serial_number,
        a.hardware_version, a.device_type, a.device_checked_at,
-       {CANDIDATE_EXPR} AS hik_candidate,
+       a.camera_vendor,
+       {HIK_RESOLVED_EXPR} AS hik_candidate,
+       ({RTSP_EXPR} OR a.camera_vendor IS NOT NULL) AS camera_asset,
        COALESCE(
            string_agg(
                CASE WHEN p.service IS NULL THEN p.port || '/' || p.protocol
@@ -112,7 +122,8 @@ def list_subnets(
                count(*) AS total,
                count(*) FILTER (WHERE a.alive) AS alive,
                count(*) FILTER (WHERE a.syslog_status = 'configured') AS syslog_configured,
-               count(*) FILTER (WHERE {CANDIDATE_EXPR}) AS camera_candidates,
+               count(*) FILTER (WHERE {HIK_RESOLVED_EXPR}) AS camera_candidates,
+               count(*) FILTER (WHERE {RTSP_EXPR}) AS rtsp_cameras,
                count(*) FILTER (WHERE a.device_checked_at IS NOT NULL) AS cameras_enriched,
                min(a.first_seen) AS first_seen,
                max(a.last_seen) AS last_seen
@@ -169,7 +180,7 @@ def export_assets(
     rows = query(f"{SELECT_ASSETS} {where} GROUP BY a.id ORDER BY a.ip::inet", params)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "services", "first_seen", "last_seen"])
+    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "services", "first_seen", "last_seen"])
     for a in rows:
         writer.writerow(
             [
@@ -179,6 +190,7 @@ def export_assets(
                 a["hostname"] or "",
                 a["os_guess"] or "",
                 "yes" if a["alive"] else "no",
+                a["camera_vendor"] or "",
                 a["device_model"] or "",
                 a["firmware_version"] or "",
                 a["firmware_release_date"] or "",
@@ -199,6 +211,42 @@ def export_assets(
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="ucam-assets-{stamp}.csv"'},
     )
+
+
+@router.get("/vendors")
+def list_vendors(principal: dict = Depends(require_scope("read"))):
+    """Controlled vocabulary for the camera-vendor dropdown (registry-driven)."""
+    return query(
+        "SELECT code, display_name, engine, supports_enrich, supports_syslog"
+        " FROM camera_vendor_registry ORDER BY sort"
+    )
+
+
+class VendorBody(BaseModel):
+    camera_vendor: str | None  # null = back to auto-detect; 'none' = not a camera
+
+
+@router.patch("/{asset_id}")
+def set_vendor(asset_id: int, body: VendorBody, principal: dict = Depends(require_scope("syslog_apply"))):
+    """Classify an asset's camera vendor manually; persists across re-scans."""
+    asset = query("SELECT id, host(ip) AS ip, camera_vendor FROM ip_assets WHERE id = %s", (asset_id,), one=True)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    v = (body.camera_vendor or "").strip().lower() or None
+    if v is not None and v != "none":
+        reg = query(
+            "SELECT engine FROM camera_vendor_registry WHERE code = %s", (v,), one=True
+        )
+        if reg is None:
+            raise HTTPException(status_code=422, detail=f"Unknown vendor '{v}'")
+        if not reg["engine"]:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Vendor '{v}' is planned but has no engine yet; classification unlocks when one ships",
+            )
+    execute("UPDATE ip_assets SET camera_vendor = %s WHERE id = %s", (v, asset_id))
+    audit(principal["actor"], "asset.vendor_set", asset["ip"], v or "auto")
+    return {"id": asset_id, "ip": asset["ip"], "camera_vendor": v}
 
 
 @router.get("/{asset_id}")

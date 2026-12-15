@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS ip_assets (
     serial_number    TEXT,
     hardware_version TEXT,
     device_type      TEXT,
-    device_checked_at TIMESTAMPTZ
+    device_checked_at TIMESTAMPTZ,
+    camera_vendor    TEXT CHECK (camera_vendor IN ('hikvision','bosch','panasonic','none'))
 );
 CREATE INDEX IF NOT EXISTS ip_assets_last_seen_idx ON ip_assets (last_seen DESC);
 COMMENT ON TABLE ip_assets IS 'One row per IPv4 address ever observed: the authoritative network inventory.';
@@ -80,6 +81,27 @@ COMMENT ON COLUMN ip_assets.device_model IS 'Exact camera model from credentiale
 COMMENT ON COLUMN ip_assets.firmware_version IS 'Firmware version from ISAPI deviceInfo, e.g. V5.7.10 build 250417; firmware currency audits start here.';
 COMMENT ON COLUMN ip_assets.serial_number IS 'Serial number from ISAPI deviceInfo; for warranty/asset-register reconciliation.';
 COMMENT ON COLUMN ip_assets.device_checked_at IS 'When the credentialed read-only deviceInfo enrichment last succeeded.';
+COMMENT ON COLUMN ip_assets.camera_vendor IS 'Manual camera-vendor classification overriding Nmap auto-detection: hikvision|bosch|panasonic|none (=not a camera); NULL = auto-detect from scan data. Persists across re-scans.';
+
+-- Controlled vocabulary for the per-asset vendor classification dropdown.
+-- The UI renders its options from this table, so onboarding a new vendor is
+-- one row plus an engine module in the worker, not a code change everywhere.
+CREATE TABLE IF NOT EXISTS camera_vendor_registry (
+    code              TEXT PRIMARY KEY,
+    display_name      TEXT NOT NULL,
+    engine            TEXT,
+    supports_enrich   BOOLEAN NOT NULL DEFAULT FALSE,
+    supports_syslog   BOOLEAN NOT NULL DEFAULT FALSE,
+    sort              INT NOT NULL DEFAULT 0
+);
+COMMENT ON TABLE camera_vendor_registry IS 'Known camera vendors. engine = worker module implementing ISAPI/ONVIF handling; NULL = planned, shown disabled in the UI and never probed.';
+COMMENT ON COLUMN camera_vendor_registry.engine IS 'Worker engine module for this vendor (hik_isapi); NULL means no engine yet: classification is possible only once an engine ships.';
+
+INSERT INTO camera_vendor_registry (code, display_name, engine, supports_enrich, supports_syslog, sort) VALUES
+    ('hikvision', 'Hikvision',  'hik_isapi', TRUE,  TRUE,  1),
+    ('bosch',     'Bosch',      NULL,        FALSE, FALSE, 2),
+    ('panasonic', 'Panasonic',  NULL,        FALSE, FALSE, 3)
+ON CONFLICT (code) DO NOTHING;
 
 -- Open ports / services per asset.
 CREATE TABLE IF NOT EXISTS asset_ports (

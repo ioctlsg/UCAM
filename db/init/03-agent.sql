@@ -5,6 +5,7 @@
 CREATE OR REPLACE VIEW v_assets AS
 SELECT host(a.ip) AS ip_address, a.mac AS mac_address, a.vendor AS hardware_vendor,
        a.hostname, a.os_guess AS os_fingerprint, a.alive AS is_alive,
+       a.camera_vendor AS camera_vendor_override,
        a.device_model AS camera_model, a.firmware_version, a.serial_number,
        a.syslog_status, a.syslog_server,
        a.first_seen AS first_observed_at, a.last_seen AS last_observed_at
