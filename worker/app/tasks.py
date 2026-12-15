@@ -391,3 +391,153 @@ def hik_enrich(job_id: int, camera_user: str, camera_password: str) -> None:
         (done, enriched, failed, auth_failed, job_id),
     )
     log.info("enrich job %s completed over %d candidates (%d enriched)", job_id, done, enriched)
+
+
+# ---------- NTP: per-subnet time synchronisation ----------
+
+@app.task(name="app.tasks.ntp_test")
+def ntp_test(endpoint_id: int) -> None:
+    """Prove the subnet's NTP server is actually serving: one real SNTP query.
+
+    A reply with a sane stratum/timestamps is the whole proof — no token game
+    is possible, the server either tells the truth about the time or it does
+    not answer. Only an answered query moves the gate to 'verified'.
+    """
+    import json
+
+    from . import sntp
+
+    ep = query("SELECT id, subnet::text AS subnet, host(host) AS host, port FROM ntp_endpoints WHERE id = %s",
+               (endpoint_id,), one=True)
+    if ep is None:
+        return
+    try:
+        evidence = sntp.query(ep["host"], ep["port"])
+        execute(
+            "UPDATE ntp_endpoints SET status = 'verified', verified_at = now(),"
+            " test_result = %s::jsonb, test_error = NULL, tested_at = now() WHERE id = %s",
+            (json.dumps(evidence), endpoint_id),
+        )
+        log.info("NTP test %s passed: %s", ep["subnet"], evidence)
+    except sntp.NtpTestError as exc:
+        execute(
+            "UPDATE ntp_endpoints SET status = 'failed', test_error = %s, test_result = NULL,"
+            " tested_at = now(), verified_at = NULL WHERE id = %s",
+            (str(exc)[:500], endpoint_id),
+        )
+        log.warning("NTP test %s failed: %s", ep["subnet"], exc)
+    except Exception as exc:  # defensive: unexpected errors must not leave 'unverified' hanging
+        execute(
+            "UPDATE ntp_endpoints SET status = 'failed', test_error = %s, tested_at = now() WHERE id = %s",
+            (str(exc)[:500], endpoint_id),
+        )
+        log.exception("NTP test %s errored", ep["subnet"])
+
+
+NTP_STATUS_TO_ASSET = {
+    "ConfiguredVerified": "configured",
+    "AlreadyConfigured": "configured",
+    "WouldChange": "would_change",
+    "WriteNeedsReview": "needs_review",
+    "AuthenticationFailed": "failed",
+    "Timeout": "failed",
+    "Failed": "failed",
+    "NotHikvision": "not_hikvision",
+}
+
+
+@app.task(name="app.tasks.ntp_run")
+def ntp_run(job_id: int, camera_user: str, camera_password: str) -> None:
+    """Audit/apply NTP + timezone on the explicitly-classified cameras of one /24."""
+
+    from .hik_isapi import HikError, process_address_ntp
+
+    job = query(
+        "SELECT j.id, j.endpoint_id, j.subnet::text AS subnet, j.mode, j.status,"
+        " e.status AS ep_status, host(e.host) AS ep_host, e.timezone"
+        " FROM ntp_jobs j JOIN ntp_endpoints e ON e.id = j.endpoint_id WHERE j.id = %s",
+        (job_id,),
+        one=True,
+    )
+    if job is None:
+        return
+    if job["status"] != "pending":
+        log.info("ntp job %s not pending (%s)", job_id, job["status"])
+        return
+    if job["ep_status"] != "verified":
+        # second gate: the subnet's endpoint may have re-locked between queueing and running
+        execute(
+            "UPDATE ntp_jobs SET status = 'failed', error = %s, finished_at = now() WHERE id = %s",
+            (f"NTP endpoint not verified (gate={job['ep_status']})", job_id),
+        )
+        return
+    execute("UPDATE ntp_jobs SET status = 'running', started_at = now() WHERE id = %s", (job_id,))
+
+    targets = query(
+        "SELECT host(ip) AS ip FROM ip_assets WHERE alive AND ip <<= %s::cidr"
+        " AND camera_vendor = 'hikvision' ORDER BY ip",
+        (job["subnet"],),
+    )
+    ntp_label = f"{job['ep_host']} ({job['timezone']})"
+    counts = {"configured": 0, "would_change": 0, "failed": 0, "auth_failed": 0}
+    done = 0
+    aborted = False
+
+    for t in targets:
+        ip = t["ip"]
+        try:
+            res = process_address_ntp(ip, job["ep_host"], job["timezone"],
+                                      camera_user, camera_password, job["mode"])
+        except HikError as e:
+            res = {"ip": ip, "model": None, "previous_ntp_server": None, "previous_timezone": None,
+                   "status": e.kind, "detail": str(e), "before_xml": None}
+            if e.abort:
+                aborted = True
+        except Exception as e:
+            res = {"ip": ip, "model": None, "previous_ntp_server": None, "previous_timezone": None,
+                   "status": "Failed", "detail": str(e)[:500], "before_xml": None}
+
+        done += 1
+        mapped = NTP_STATUS_TO_ASSET.get(res["status"], "failed")
+        if mapped == "configured":
+            counts["configured"] += 1
+        elif mapped == "would_change":
+            counts["would_change"] += 1
+        elif res["status"] == "AuthenticationFailed":
+            counts["auth_failed"] += 1
+        elif res["status"] != "NotHikvision":
+            counts["failed"] += 1
+
+        try:
+            execute(
+                "INSERT INTO ntp_camera_results (job_id, ip, model, previous_ntp_server,"
+                " previous_timezone, status, detail, before_xml)"
+                " VALUES (%s, %s::inet, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (job_id, ip) DO UPDATE SET status = EXCLUDED.status,"
+                " detail = EXCLUDED.detail, checked_at = now()",
+                (job_id, ip, res["model"], res["previous_ntp_server"], res["previous_timezone"],
+                 res["status"], res["detail"][:2000], res["before_xml"]),
+            )
+            if res["status"] != "NotHikvision":
+                execute(
+                    "UPDATE ip_assets SET ntp_status = %s, ntp_server = %s, ntp_checked_at = now()"
+                    " WHERE ip = %s::inet",
+                    (mapped, ntp_label, ip),
+                )
+            execute("UPDATE ntp_jobs SET done = %s WHERE id = %s", (done, job_id))
+        except Exception:
+            log.exception("failed to persist NTP result for %s", ip)
+
+        if aborted:
+            break
+
+    status = "aborted" if aborted else "completed"
+    execute(
+        "UPDATE ntp_jobs SET status = %s, done = %s, configured = %s, would_change = %s,"
+        " failed = %s, auth_failed = %s, error = %s, finished_at = now() WHERE id = %s",
+        (status, done, counts["configured"], counts["would_change"], counts["failed"],
+         counts["auth_failed"],
+         "aborted after WriteNeedsReview — inspect the last camera before rerunning" if aborted else None,
+         job_id),
+    )
+    log.info("ntp %s job %s %s over %d targets", job["mode"], job_id, status, done)

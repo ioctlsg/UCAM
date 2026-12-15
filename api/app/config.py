@@ -15,8 +15,12 @@ class Settings:
     SYSLOG_TEST_TASK_NAME: str = "app.tasks.syslog_test"
     HIK_RUN_TASK_NAME: str = "app.tasks.hik_run"
     HIK_ENRICH_TASK_NAME: str = "app.tasks.hik_enrich"
+    NTP_TEST_TASK_NAME: str = "app.tasks.ntp_test"
+    NTP_RUN_TASK_NAME: str = "app.tasks.ntp_run"
     # A syslog verification older than this re-locks the gate
     SYSLOG_VERIFY_TTL_HOURS: int = int(os.environ.get("SYSLOG_VERIFY_TTL_HOURS", "168"))
+    # An NTP readiness test older than this re-locks the subnet's gate
+    NTP_VERIFY_TTL_HOURS: int = int(os.environ.get("NTP_VERIFY_TTL_HOURS", "168"))
 
 
 settings = Settings()

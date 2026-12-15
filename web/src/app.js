@@ -84,10 +84,12 @@ function filters() {
   const q = encodeURIComponent($("#asset-search").value.trim());
   const alive = $("#asset-alive").value;
   const syslog = $("#asset-syslog").value;
+  const ntp = $("#asset-ntp").value;
   let s = "";
   if (q) s += "&q=" + q;
   if (alive) s += "&alive=" + alive;
   if (syslog) s += "&syslog=" + syslog;
+  if (ntp) s += "&ntp=" + ntp;
   return s;
 }
 function setArrows(tableSel, active) {
@@ -138,10 +140,13 @@ async function refreshSubnets() {
         <td>${s.total}</td>
         <td>${cameraCell(s)}</td>
         <td>${s.syslog_configured ? `<span class="badge ok">${s.syslog_configured} configured</span>` : '<span class="badge na">—</span>'}</td>
+        <td>${ntpCell(s)}</td>
         <td class="small">${fmtTime(s.last_seen)}</td>
         <td class="rowactions">
           ${gateVerified && s.alive > 0 ? `<button class="ghost hik-btn" data-mode="audit">Audit</button>
           <button class="primary hik-btn" data-mode="apply">Apply ▸</button>` : ""}
+          ${s.ntp_status === "verified" && s.alive > 0 ? `<button class="ghost ntp-run-btn" data-mode="audit">Audit NTP</button>
+          <button class="primary ntp-run-btn" data-mode="apply">Apply NTP ▸</button>` : ""}
           <button class="ghost">View →</button>
         </td>
       </tr>`
@@ -149,7 +154,7 @@ async function refreshSubnets() {
       .join("");
     tbody.querySelectorAll("tr").forEach((tr) => {
       tr.addEventListener("click", (e) => {
-        if (e.target.classList.contains("hik-btn")) return;
+        if (e.target.classList.contains("hik-btn") || e.target.closest(".ntp-btn, .ntp-run-btn")) return;
         subnetFilter = tr.dataset.subnet;
         page = 0;
         setModeButtons();
@@ -159,6 +164,14 @@ async function refreshSubnets() {
     tbody.querySelectorAll(".hik-btn").forEach((btn) =>
       btn.addEventListener("click", () =>
         openHikModal(btn.closest("tr").dataset.subnet, btn.dataset.mode)
+      )
+    );
+    tbody.querySelectorAll(".ntp-btn").forEach((btn) =>
+      btn.addEventListener("click", () => openNtpModal(btn.closest("tr").dataset.subnet))
+    );
+    tbody.querySelectorAll(".ntp-run-btn").forEach((btn) =>
+      btn.addEventListener("click", () =>
+        openNtpRunModal(btn.closest("tr").dataset.subnet, btn.dataset.mode)
       )
     );
     const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
@@ -189,6 +202,7 @@ async function refreshAssets() {
         <td>${cameraCellAsset(a)}</td>
         <td>${badge(a.alive, "up", "down")}</td>
         <td>${syslogBadge(a.syslog_status, a.syslog_server)}</td>
+        <td>${ntpBadge(a.ntp_status, a.ntp_server)}</td>
         <td class="small">${fmtTime(a.last_seen)}</td>
       </tr>`
       )
@@ -266,6 +280,10 @@ $("#asset-alive").addEventListener("change", () => {
   refreshAssetView();
 });
 $("#asset-syslog").addEventListener("change", () => {
+  page = snetPage = 0;
+  refreshAssetView();
+});
+$("#asset-ntp").addEventListener("change", () => {
   page = snetPage = 0;
   refreshAssetView();
 });
@@ -386,6 +404,132 @@ function syslogBadge(status, server) {
   const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na" }[status] || "na";
   return `<span class="badge ${cls}" title="${server || ""}">${status.replace(/_/g, " ")}</span>`;
 }
+
+/* ---------- per-subnet NTP ---------- */
+let ntpCtx = null; // { subnet }
+let ntpPoll = null;
+
+function ntpBadge(status, server) {
+  if (!status) return '<span class="badge na" title="time sync never checked">—</span>';
+  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na" }[status] || "na";
+  const label = status === "configured" ? "synced" : status.replace(/_/g, " ");
+  return `<span class="badge ${cls}" title="${server || ""}">${label}</span>`;
+}
+
+function ntpCell(s) {
+  if (!s.ntp_status) {
+    if (!(s.camera_candidates > 0)) return '<span class="badge na" title="no NTP configured; this subnet has no selected cameras">—</span>';
+    return `<button class="ghost ntp-btn">Set NTP…</button>`;
+  }
+  const ok = s.ntp_status === "verified";
+  const t = `NTP ${s.ntp_host}:${s.ntp_port}, timezone ${s.ntp_timezone} — ${s.ntp_status}` +
+    (s.ntp_verified_at ? ` (proven by SNTP answer at ${fmtTime(s.ntp_verified_at)})` : "");
+  const badgeHtml = ok
+    ? `<span class="badge ok" title="${t}">✓ ${s.ntp_host}</span>`
+    : `<span class="badge off" title="${t}">🔒 ${s.ntp_status}</span>`;
+  return `${badgeHtml} <button class="ghost ntp-btn">Configure</button>`;
+}
+
+async function openNtpModal(subnet) {
+  ntpCtx = { subnet };
+  $("#ntp-modal-title").textContent = `NTP for ${subnet}`;
+  $("#ntp-error").textContent = "";
+  $("#ntp-result").textContent = "";
+  try {
+    const d = await api("/ntp/endpoint?subnet=" + encodeURIComponent(subnet));
+    const ep = d.endpoint;
+    if (ep) {
+      $("#ntp-host").value = ep.host;
+      $("#ntp-port").value = ep.port;
+      $("#ntp-tz").value = ep.timezone;
+      renderNtpGate(ep);
+    } else {
+      $("#ntp-host").value = "";
+      $("#ntp-port").value = "123";
+      $("#ntp-tz").value = "SGT-8:00:00";
+      $("#ntp-gate-line").textContent = "No NTP server configured for this subnet yet. Set the address and test it.";
+    }
+  } catch (err) {
+    $("#ntp-error").textContent = err.message;
+  }
+  $("#ntp-modal").classList.remove("hidden");
+}
+
+function renderNtpGate(ep) {
+  const line = $("#ntp-gate-line"), res = $("#ntp-result");
+  if (!ep) { line.textContent = ""; res.textContent = ""; return; }
+  if (ep.status === "verified") {
+    line.textContent = `🔓 Ready — the server answered UCAM's SNTP query at ${fmtTime(ep.verified_at)}. ` +
+      `Audit/Apply NTP are enabled for ${ep.subnet}. Timezone enforced on apply: ${ep.timezone}.`;
+    const r = ep.test_result || {};
+    res.textContent = `Evidence: stratum ${r.stratum}, ref ${r.ref_id}, server time ${r.server_time}, ` +
+      `clock offset ${r.offset_ms} ms, round trip ${r.round_trip_ms} ms`;
+  } else if (ep.status === "failed") {
+    line.textContent = `🔒 Test failed: ${ep.test_error || "no usable NTP answer"}. Cameras stay untouched until the server answers a query.`;
+    res.textContent = "";
+  } else {
+    line.textContent = "🔒 Not verified — run Test NTP server. One SNTP query; only an answered query unlocks Audit/Apply.";
+    res.textContent = "";
+  }
+}
+
+async function saveNtpEndpoint() {
+  await api("/ntp/endpoint", {
+    method: "PUT",
+    body: JSON.stringify({
+      subnet: ntpCtx.subnet,
+      host: $("#ntp-host").value.trim(),
+      port: parseInt($("#ntp-port").value, 10) || 123,
+      timezone: $("#ntp-tz").value.trim(),
+    }),
+  });
+}
+
+function pollNtpUntilSettled(n = 8) {
+  clearTimeout(ntpPoll);
+  let left = n;
+  const tick = async () => {
+    try {
+      const d = await api("/ntp/endpoint?subnet=" + encodeURIComponent(ntpCtx.subnet));
+      renderNtpGate(d.endpoint);
+      if (--left > 0 && d.endpoint && d.endpoint.status === "unverified") {
+        ntpPoll = setTimeout(tick, 1500);
+      } else if (d.endpoint && d.endpoint.status === "verified") {
+        refreshSubnets();
+      }
+    } catch (err) {
+      $("#ntp-error").textContent = err.message;
+    }
+  };
+  ntpPoll = setTimeout(tick, 1500);
+}
+
+$("#ntp-modal-close").addEventListener("click", () => {
+  clearTimeout(ntpPoll);
+  $("#ntp-modal").classList.add("hidden");
+  refreshSubnets();
+});
+$("#ntp-save").addEventListener("click", async () => {
+  $("#ntp-error").textContent = "";
+  try {
+    const d = await saveNtpEndpoint();
+    renderNtpGate(d.endpoint);
+  } catch (err) {
+    $("#ntp-error").textContent = err.message;
+  }
+});
+$("#ntp-test").addEventListener("click", async () => {
+  $("#ntp-error").textContent = "";
+  try {
+    await saveNtpEndpoint();          // always test exactly what is in the form
+    await api("/ntp/test", { method: "POST", body: JSON.stringify({ subnet: ntpCtx.subnet }) });
+    $("#ntp-gate-line").textContent = "Sending one SNTP query…";
+    $("#ntp-result").textContent = "";
+    pollNtpUntilSettled();
+  } catch (err) {
+    $("#ntp-error").textContent = err.message;
+  }
+});
 
 /* Camera columns: Nmap flags RTSP camera assets; a vendor dropdown classifies them;
    enrichment (read-only ISAPI) fills identity for those resolved as Hikvision. */
@@ -526,24 +670,29 @@ async function refreshSyslog() {
 
 async function refreshHikJobs() {
   try {
-    const jobs = await api("/syslog/jobs");
+    const [hik, ntp] = await Promise.all([api("/syslog/jobs"), api("/ntp/jobs")]);
+    const jobs = [
+      ...hik.map((j) => ({ ...j, kind: "syslog" })),
+      ...ntp.map((j) => ({ ...j, kind: "ntp" })),
+    ].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
     const tbody = $("#hik-jobs-table tbody");
     tbody.innerHTML = jobs
       .map(
         (j) => {
           const pct = j.total ? Math.round((j.done / j.total) * 100) : 0;
           const running = j.status === "running" || j.status === "pending";
+          const mode = j.kind === "ntp" ? `ntp ${j.mode}` : j.mode;
           return `<tr>
           <td>${j.id}</td>
           <td class="mono">${j.subnet}</td>
-          <td>${j.mode}</td>
+          <td>${mode}</td>
           <td>${hikStatusBadge(j.status)}</td>
           <td><div class="bar"><div class="fill" style="width:${pct}%"></div></div><span class="small">${j.done}/${j.total}</span></td>
           <td>${j.configured || ""}</td>
           <td>${j.would_change || ""}</td>
           <td>${[j.failed && j.failed + " err", j.auth_failed && j.auth_failed + " auth"].filter(Boolean).join(", ")}</td>
           <td class="small">${fmtTime(j.started_at)}</td>
-          <td><button class="ghost" onclick="showHik(${j.id})">Results</button></td>
+          <td><button class="ghost" onclick="showHik(${j.id}, '${j.kind}')">Results</button></td>
         </tr>`;
         }
       )
@@ -562,9 +711,9 @@ function hikStatusBadge(s) {
   return `<span class="badge ${cls}">${s}</span>`;
 }
 
-window.showHik = async (id) => {
-  const j = await api(`/syslog/jobs/${id}`);
-  $("#hik-detail-title").textContent = `— job #${id} (${j.subnet}, ${j.mode})${j.error ? " · " + j.error : ""}`;
+window.showHik = async (id, kind = "syslog") => {
+  const j = await api(`/${kind}/jobs/${id}`);
+  $("#hik-detail-title").textContent = `— ${kind === "ntp" ? "NTP " : ""}job #${id} (${j.subnet}, ${j.mode})${j.error ? " · " + j.error : ""}`;
   const authFails = j.results.filter((r) => r.status === "AuthenticationFailed").map((r) => r.ip);
   const af = $("#hik-authfail");
   af.classList.toggle("hidden", authFails.length === 0);
@@ -574,7 +723,9 @@ window.showHik = async (id) => {
       (r) => `<tr>
       <td class="mono">${r.ip}</td>
       <td>${r.model || ""}</td>
-      <td class="mono small">${[r.previous_server, r.previous_port].filter(Boolean).join(":") || ""}</td>
+      <td class="mono small">${kind === "ntp"
+        ? [r.previous_ntp_server, r.previous_timezone].filter(Boolean).join(" · ")
+        : [r.previous_server, r.previous_port].filter(Boolean).join(":") || ""}</td>
       <td>${hikStatusBadge(r.status)}</td>
       <td class="small">${r.detail || ""}</td>
       <td class="small">${fmtTime(r.checked_at)}</td>
@@ -618,10 +769,10 @@ $("#sl-confirm").addEventListener("click", async () => {
   }
 });
 
-/* Hikvision run dialog */
-let hikCtx = null;
+/* Hikvision run dialog (syslog or NTP audit/apply for a subnet) */
+let hikCtx = null; // { kind: 'syslog'|'ntp', subnet, mode }
 function openHikModal(subnet, mode) {
-  hikCtx = { subnet, mode };
+  hikCtx = { kind: "syslog", subnet, mode };
   const titles = {
     apply: "Apply syslog to " + subnet,
     audit: "Audit syslog on " + subnet,
@@ -632,6 +783,22 @@ function openHikModal(subnet, mode) {
     apply: `Every alive address in ${subnet} is probed; recognized Hikvision cameras are pointed at the verified syslog receiver with read-back verification. This WRITES camera settings.`,
     audit: `Read-only: ${subnet}'s alive addresses are probed, nothing is written to the cameras.`,
     deviceinfo: `Read-only: camera candidates in ${subnet} (found by Nmap: Hikvision vendor, ISAPI banner or RTSP+web ports) get their exact model, firmware version, hardware version and serial pulled over ISAPI. Nothing is written to the cameras, and no syslog verification is needed.`,
+  };
+  $("#hik-modal-sub").textContent = subs[mode];
+  $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");
+  $("#hik-user").value = "";
+  $("#hik-pass").value = "";
+  $("#hik-apply-confirm").value = "";
+  $("#hik-modal-error").textContent = "";
+  $("#hik-modal").classList.remove("hidden");
+}
+
+function openNtpRunModal(subnet, mode) {
+  hikCtx = { kind: "ntp", subnet, mode };
+  $("#hik-modal-title").textContent = (mode === "apply" ? "Apply NTP to " : "Audit NTP on ") + subnet;
+  const subs = {
+    audit: `Read-only: the cameras you classified in ${subnet} are read over ISAPI and compared against this subnet's verified NTP server and timezone. Nothing is written.`,
+    apply: `The cameras you classified in ${subnet} get timeMode=NTP, this subnet's verified NTP server and the enforced timezone, with read-back verification. Only cameras whose vendor you selected are touched. This WRITES camera settings.`,
   };
   $("#hik-modal-sub").textContent = subs[mode];
   $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");
@@ -652,7 +819,7 @@ $("#hik-modal-run").addEventListener("click", async () => {
   };
   if (hikCtx.mode === "apply") body.confirm = $("#hik-apply-confirm").value.trim();
   try {
-    await api("/syslog/jobs", { method: "POST", body: JSON.stringify(body) });
+    await api(hikCtx.kind === "ntp" ? "/ntp/jobs" : "/syslog/jobs", { method: "POST", body: JSON.stringify(body) });
     $("#hik-modal").classList.add("hidden");
     show("syslog");
   } catch (err) {

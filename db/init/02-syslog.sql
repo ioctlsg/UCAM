@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS action_audit (
 );
 CREATE INDEX IF NOT EXISTS action_audit_at_idx ON action_audit (at DESC);
 COMMENT ON TABLE action_audit IS 'Append-only audit trail. actor is a username, "token:<name>" for API tokens, or "worker". No secrets are ever stored in detail.';
-COMMENT ON COLUMN action_audit.action IS 'Dotted action name: scan.create, scan.cancel, syslog.endpoint.set, syslog.test, syslog.confirm, hik.audit, hik.apply, token.create, token.revoke.';
+COMMENT ON COLUMN action_audit.action IS 'Dotted action name: scan.create, scan.cancel, syslog.endpoint.set, syslog.test, syslog.confirm, hik.audit, hik.apply, ntp.endpoint.set, ntp.test, ntp.audit, ntp.apply, token.create, token.revoke.';
 
 -- Scoped API tokens for automation and future agents.
 CREATE TABLE IF NOT EXISTS api_tokens (

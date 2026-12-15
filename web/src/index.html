@@ -55,6 +55,15 @@
         <option value="failed">Failed</option>
         <option value="not_hikvision">Not Hikvision</option>
       </select>
+      <select id="asset-ntp">
+        <option value="">NTP: any</option>
+        <option value="none">Never checked</option>
+        <option value="configured">Synced</option>
+        <option value="would_change">Needs change</option>
+        <option value="needs_review">Needs review</option>
+        <option value="failed">Failed</option>
+        <option value="not_hikvision">Not Hikvision</option>
+      </select>
       <button id="asset-refresh" class="ghost">Refresh</button>
       <button id="asset-export" class="ghost">Export CSV</button>
     </section>
@@ -67,6 +76,7 @@
           <th class="sortable" data-snet="total">Assets <span class="arr"></span></th>
           <th>Cameras</th>
           <th>Syslog</th>
+          <th>NTP</th>
           <th class="sortable" data-snet="last_seen">Last seen <span class="arr"></span></th>
           <th></th>
         </tr></thead>
@@ -90,6 +100,7 @@
           <th>Camera <span class="small" title="Populated by the credentialed, read-only ISAPI enrichment (model / firmware / serial)">(ISAPI)</span></th>
           <th>Alive</th>
           <th>Syslog</th>
+          <th>NTP</th>
           <th class="sortable" data-sort="last_seen">Last seen <span class="arr"></span></th>
         </tr></thead>
         <tbody></tbody>
@@ -164,7 +175,7 @@
       <div id="hik-authfail" class="small hidden"></div>
       <table id="hik-results-table">
         <thead><tr>
-          <th>IP</th><th>Model</th><th>Previous server</th><th>Status</th><th>Detail</th><th>Checked</th>
+          <th>IP</th><th>Model</th><th>Previous (server / tz)</th><th>Status</th><th>Detail</th><th>Checked</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -200,6 +211,41 @@
       <div class="toolbar" style="justify-content:flex-end;margin:0">
         <button id="hik-modal-cancel" class="ghost">Cancel</button>
         <button id="hik-modal-run" class="primary">Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- NTP dialog: per-subnet NTP server, SNTP readiness proof, enforced timezone -->
+  <div id="ntp-modal" class="modal hidden">
+    <div class="modal-card card">
+      <h2 id="ntp-modal-title">NTP for subnet</h2>
+      <p class="muted">UCAM pushes this NTP server and timezone only to the cameras you classified
+        in this /24. Before any camera is touched, the worker must receive a real SNTP answer from
+        the server — that answer (stratum, clock offset) unlocks Audit/Apply. No answer, no push.</p>
+      <div class="modal-fields">
+        <input id="ntp-host" placeholder="NTP server IP for this subnet, e.g. 10.0.5.10">
+        <input id="ntp-port" placeholder="Port" value="123" style="max-width:110px">
+        <input id="ntp-tz" placeholder="Timezone (POSIX)" value="SGT-8:00:00" list="ntp-tz-list">
+        <datalist id="ntp-tz-list">
+          <option value="SGT-8:00:00" label="Singapore (UTC+8)"></option>
+          <option value="HKT-8:00:00" label="Hong Kong (UTC+8)"></option>
+          <option value="MYT-8:00:00" label="Kuala Lumpur (UTC+8)"></option>
+          <option value="THA-7:00:00" label="Bangkok (UTC+7)"></option>
+          <option value="WIB-7:00:00" label="Jakarta (UTC+7)"></option>
+          <option value="JST-9:00:00" label="Tokyo (UTC+9)"></option>
+          <option value="AET-10:00:00" label="Sydney (UTC+10)"></option>
+          <option value="IST-5:30:00" label="India (UTC+5:30)"></option>
+          <option value="GMT+0:00:00" label="GMT/UTC"></option>
+          <option value="CET-1:00:00" label="Central Europe (UTC+1)"></option>
+        </datalist>
+      </div>
+      <p class="small" id="ntp-gate-line"></p>
+      <p class="small mono" id="ntp-result"></p>
+      <p id="ntp-error" class="error"></p>
+      <div class="toolbar" style="justify-content:flex-end;margin:0">
+        <button id="ntp-modal-close" class="ghost">Close</button>
+        <button id="ntp-save" class="ghost">Save</button>
+        <button id="ntp-test" class="primary">Test NTP server</button>
       </div>
     </div>
   </div>

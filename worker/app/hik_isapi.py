@@ -256,3 +256,100 @@ def process_address(ip: str, endpoint_host: str, endpoint_port: int,
     out["status"] = VERIFIED
     out["detail"] = "read-back verified; confirm message arrival on the receiver separately"
     return out
+
+
+# ---------- time / NTP (ISAPI /ISAPI/System/time) ----------
+
+TIME_FIELDS = ("timeMode", "timeZone", "enabledDST", "primaryNTPServer")
+
+
+def _time_matches(root: ET.Element, ntp_host: str, timezone: str) -> bool:
+    return (
+        _value(root, "timeMode").upper() == "NTP"
+        and _value(root, "primaryNTPServer") == ntp_host
+        and _value(root, "timeZone") == timezone
+        and _value(root, "enabledDST") == "false"
+    )
+
+
+def process_address_ntp(ip: str, ntp_host: str, timezone: str,
+                        username: str, password: str, mode: str,
+                        scheme: str = "http", web_port: int = 80) -> dict:
+    """Audit or apply time settings on one address. Returns an ntp_camera_results-shaped dict.
+
+    Desired state (everything else in the Time document is preserved verbatim):
+    timeMode=NTP, primaryNTPServer=<subnet's NTP server>, timeZone=<enforced>,
+    enabledDST=false — so syslog timestamps are comparable across the estate.
+    Same safety rules as the syslog engine: DS-2*/iDS-2* models only, read-back
+    verification, write-outcome uncertainty aborts the run.
+    """
+    out = {"ip": ip, "model": None, "previous_ntp_server": None, "previous_timezone": None,
+           "status": FAILED, "detail": "", "before_xml": None}
+    client = HikClient(ip, scheme, web_port, username, password)
+
+    device = client.get_xml("ISAPI/System/deviceInfo")
+    model = _value(device, "model")
+    out["model"] = model
+    if _ln(device) != "DeviceInfo" or not MODEL_RE.match(model or ""):
+        out["status"] = NOT_HIK
+        out["detail"] = f"not a recognized Hikvision camera model ({model or 'unknown'})"
+        return out
+
+    raw = client._do("GET", "ISAPI/System/time")
+    current = ET.fromstring(raw)
+    if _ln(current) != "Time":
+        out["detail"] = "unexpected /ISAPI/System/time response"
+        return out
+    out["before_xml"] = raw
+    out["previous_ntp_server"] = _value(current, "primaryNTPServer") or None
+    out["previous_timezone"] = _value(current, "timeZone") or None
+
+    # capabilities when the firmware offers them: refuse to write fields it does not declare
+    try:
+        cap = client.get_xml("ISAPI/System/time/capabilities")
+    except HikError as e:
+        cap = None
+        if e.kind == AUTH_FAILED:
+            raise
+    if cap is not None:
+        missing = [f for f in TIME_FIELDS if _child(cap, f) is None]
+        if missing:
+            out["detail"] = f"time settings not writable on this firmware (no capability for {', '.join(missing)})"
+            return out
+        cap_mode = _child(cap, "timeMode")
+        if cap_mode is not None:
+            inner = _child(cap_mode, "opt")
+            opts = (inner.text or "") if inner is not None else (cap_mode.get("opt") or "")
+            vals = [v.strip().upper() for v in opts.split(",") if v.strip()]
+            if vals and "NTP" not in vals:
+                out["detail"] = "firmware does not offer NTP time mode"
+                return out
+
+    if _time_matches(current, ntp_host, timezone):
+        out["status"] = ALREADY
+        out["detail"] = f"already NTP-synced to {ntp_host} ({timezone})"
+        return out
+    if mode == "audit":
+        out["status"] = WOULD_CHANGE
+        was = out["previous_ntp_server"] or out["previous_timezone"] or "manual time"
+        out["detail"] = f"currently '{was}' -> NTP {ntp_host}, {timezone}"
+        return out
+
+    # apply: write with read-back verification
+    _set_value(current, "timeMode", "NTP")
+    _set_value(current, "primaryNTPServer", ntp_host)
+    _set_value(current, "timeZone", timezone)
+    _set_value(current, "enabledDST", "false")
+    try:
+        reply = client.put_xml("ISAPI/System/time", ET.tostring(current, encoding="unicode"))
+    except HikError as e:
+        raise HikError(WRITE_REVIEW, f"write outcome uncertain: {e}", abort=True)
+    if _value(reply, "statusCode") != "1":
+        out["detail"] = f"device rejected update: {_value(reply, 'statusString')}/{_value(reply, 'subStatusCode')}"
+        return out
+    after = client.get_xml("ISAPI/System/time")
+    if not _time_matches(after, ntp_host, timezone):
+        raise HikError(WRITE_REVIEW, "read-back mismatch; inspect before_xml and re-audit", abort=True)
+    out["status"] = VERIFIED
+    out["detail"] = f"read-back verified: NTP {ntp_host}, {timezone}"
+    return out

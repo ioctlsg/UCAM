@@ -40,7 +40,8 @@ HIK_RESOLVED_EXPR = "coalesce(a.camera_vendor, '') = 'hikvision'"
 
 SELECT_ASSETS = f"""
 SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
-       a.alive, a.syslog_status, a.syslog_server, a.first_seen, a.last_seen,
+       a.alive, a.syslog_status, a.syslog_server, a.ntp_status, a.ntp_server,
+       a.first_seen, a.last_seen,
        a.device_model, a.firmware_version, a.firmware_release_date, a.serial_number,
        a.hardware_version, a.device_type, a.device_checked_at,
        a.camera_vendor,
@@ -58,7 +59,7 @@ LEFT JOIN asset_ports p ON p.asset_id = a.id
 """
 
 
-def _where(q: str | None, alive: bool | None, syslog: str | None = None):
+def _where(q: str | None, alive: bool | None, syslog: str | None = None, ntp: str | None = None):
     clauses, params = [], []
     if q:
         clauses.append(
@@ -74,6 +75,11 @@ def _where(q: str | None, alive: bool | None, syslog: str | None = None):
     elif syslog:
         clauses.append("a.syslog_status = %s")
         params.append(syslog)
+    if ntp in ("none", "unset"):
+        clauses.append("a.ntp_status IS NULL")
+    elif ntp:
+        clauses.append("a.ntp_status = %s")
+        params.append(ntp)
     return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
 
 
@@ -127,9 +133,16 @@ def list_subnets(
                count(*) FILTER (WHERE a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}) AS hik_suggested,
                count(*) FILTER (WHERE {RTSP_EXPR}) AS rtsp_cameras,
                count(*) FILTER (WHERE a.device_checked_at IS NOT NULL) AS cameras_enriched,
+               count(*) FILTER (WHERE a.ntp_status = 'configured') AS ntp_configured,
+               max(ne.status) AS ntp_status,
+               max(host(ne.host)) AS ntp_host,
+               max(ne.port) AS ntp_port,
+               max(ne.timezone) AS ntp_timezone,
+               max(ne.verified_at) AS ntp_verified_at,
                min(a.first_seen) AS first_seen,
                max(a.last_seen) AS last_seen
         FROM ip_assets a
+        LEFT JOIN ntp_endpoints ne ON ne.subnet::text = {subnet_expr}
         {where}
         GROUP BY {subnet_expr}
         ORDER BY {order}
@@ -147,12 +160,13 @@ def list_assets(
     alive: bool | None = None,
     subnet: str | None = Query(default=None, description="Restrict to a CIDR, e.g. 10.0.5.0/24"),
     syslog: str | None = Query(default=None, description="Filter: none|configured|would_change|needs_review|failed|not_hikvision"),
+    ntp: str | None = Query(default=None, description="NTP filter: none|configured|would_change|needs_review|failed|not_hikvision"),
     sort: str = Query(default="last_seen"),
     dir: str = Query(default="desc"),
     limit: int = Query(default=50, le=500),
     offset: int = Query(default=0, ge=0),
 ):
-    where, params = _where(q, alive, syslog)
+    where, params = _where(q, alive, syslog, ntp)
     net = _check_subnet(subnet)
     if net:
         where = (where + " AND " if where else "WHERE ") + "a.ip <<= %s::cidr"
@@ -172,9 +186,10 @@ def export_assets(
     alive: bool | None = None,
     subnet: str | None = None,
     syslog: str | None = None,
+    ntp: str | None = None,
 ):
     """Download the inventory as CSV. Honours the same filters as the list view."""
-    where, params = _where(q, alive, syslog)
+    where, params = _where(q, alive, syslog, ntp)
     net = _check_subnet(subnet)
     if net:
         where = (where + " AND " if where else "WHERE ") + "a.ip <<= %s::cidr"
@@ -182,7 +197,7 @@ def export_assets(
     rows = query(f"{SELECT_ASSETS} {where} GROUP BY a.id ORDER BY a.ip::inet", params)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "services", "first_seen", "last_seen"])
+    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "ntp_status", "ntp_server", "services", "first_seen", "last_seen"])
     for a in rows:
         writer.writerow(
             [
@@ -201,6 +216,8 @@ def export_assets(
                 a["device_type"] or "",
                 a["syslog_status"] or "",
                 a["syslog_server"] or "",
+                a["ntp_status"] or "",
+                a["ntp_server"] or "",
                 a["services"] or "",
                 a["first_seen"].isoformat() if a["first_seen"] else "",
                 a["last_seen"].isoformat() if a["last_seen"] else "",

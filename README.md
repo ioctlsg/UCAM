@@ -63,15 +63,16 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
                 decides anything: an asset with RTSP/web ports or a Hik banner is only
                 *suggested* ("scan suggests: Hikvision — select to enable its API"). You
                 choose the camera's vendor, and that choice is what activates the vendor's
-                API for this asset — syslog configuration/audit today, NTP next, enrichment.
-                UCAM never calls a vendor API for an asset you have not explicitly selected.
+                API for this asset — syslog, NTP time sync, enrichment, all live today for
+                Hikvision. UCAM never calls a vendor API for an asset you have not explicitly
+                selected.
                 The registry-driven list grows as engines ship (Bosch, Panasonic planned);
                 a manual choice persists across re-scans; "Not a camera" silences the asset.
  3. ENRICH      Optional, needs no syslog verification (it only reads): give the camera
                 username/password once per subnet run and UCAM pulls each selected camera's
                 exact model, firmware version, hardware version and serial over that vendor's
                 API. The row goes from "possible Hik — choose vendor" to
-                 "DS-2CD2132F-IS · fw V5.7.10", serial included for your asset register.
+                "DS-2CD2132F-IS · fw V5.7.10", serial included for your asset register.
                 Wrong credentials simply report AuthenticationFailed.
  4. PROVE       Configure the syslog receiver (e.g. Kiwi at 172.20.47.29:1468 TCP) and run
                 a test. UCAM sends a message carrying a one-time token. The token is NOT
@@ -80,13 +81,21 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
                 the alive assets you classified as cameras and drives each one through its
                 selected vendor's API — recognizing it, and (in apply mode) setting its
                 syslog server with read-back verification.
- 6. TRACK       Every asset carries its syslog badge (configured / needs change / failed / not
-                a Hik camera) plus enriched camera identity in the inventory, subnet rollups,
-                filters, and CSV export.
+ 6. SYNC        Per-subnet NTP: give the /24 its own NTP server and an enforced timezone.
+                Before UCAM pushes either to a camera, the worker must receive a real SNTP
+                answer (RFC 4330) from that server — the reply's stratum / reference / clock
+                offset is the readiness proof, shown to you before anything is written. Only
+                then do “Audit NTP” / “Apply NTP” unlock for that subnet, writing
+                timeMode=NTP + server + timezone with read-back verification.
+ 7. TRACK       Every asset carries its syslog and time-sync badges (configured / needs
+                change / failed / not a Hik camera) plus enriched camera identity in the
+                inventory, subnet rollups, filters, and CSV export.
 ```
 
-The gate is enforced **server-side** (HTTP 423), not just in the UI: changing the receiver or
-letting the verification age past `SYSLOG_VERIFY_TTL_HOURS` (default 7 days) re-locks everything.
+Both gates are enforced **server-side** (HTTP 423), not just in the UI. The syslog gate
+re-locks on receiver change or after `SYSLOG_VERIFY_TTL_HOURS`; each subnet's NTP gate
+re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY_TTL_HOURS`
+— a server that no longer answers must answer again before cameras are touched.
 
 ## What it does
 
@@ -107,10 +116,21 @@ letting the verification age past `SYSLOG_VERIFY_TTL_HOURS` (default 7 days) re-
   - camera credentials are entered per run and **never stored** — not in Postgres, not on disk.
 - Apply requires typing `APPLY` in the dialog; the API independently demands `confirm: "APPLY"`.
 
+**NTP time sync (new):**
+- Per-subnet NTP server + enforced timezone — each /24 asks for its own NTP address, so
+  sites with local time servers configure naturally.
+- Readiness gate: the worker sends a real SNTP query (RFC 4330). Only an answered query with
+  a sane stratum/timestamps unlocks that subnet's Audit/Apply; the operator sees stratum,
+  reference id and clock offset as the evidence. No override: no answer, no push.
+- Apply writes only `timeMode=NTP`, `primaryNTPServer`, `timeZone` and `enabledDST=false`
+  into `/ISAPI/System/time` (everything else preserved), then reads back to verify.
+- Same explicit-selection rule as syslog: only cameras whose vendor you selected are touched.
+
 **Agent-ready foundations:**
 - Every table/column has SQL `COMMENT`s (an ontology compiler's vocabulary);
-- curated read-only views (`v_assets`, `v_subnets`, `v_camera_syslog_state`, `v_scan_jobs`,
-  `v_syslog_endpoints`) + a `ucam_agent` Postgres role;
+- curated read-only views (`v_assets`, `v_subnets`, `v_camera_syslog_state`,
+  `v_camera_ntp_state`, `v_scan_jobs`, `v_syslog_endpoints`, `v_ntp_endpoints`) + a
+  `ucam_agent` Postgres role;
 - `action_audit` ledger for every consequential action, human or machine;
 - scoped API tokens (`read` / `scan` / `syslog_apply`) so a future agent acts as itself, under
   the same gate; see [`docs/AGENTICS.md`](docs/AGENTICS.md).
@@ -125,14 +145,15 @@ letting the verification age past `SYSLOG_VERIFY_TTL_HOURS` (default 7 days) re-
 ┌─────────────────────── Tier 2: Application ─────────────────────────┐
 │  api (FastAPI)             worker (Celery, concurrency 1)           │
 │  · auth scans assets       · scan_subnet — one /24 per task         │
-│  · syslog gate + jobs ─►   · syslog_test — TCP token message        │
-│  · scoped API tokens       · hik_run — ISAPI audit/apply per /24    │
+│  · syslog + NTP gates ─►   · syslog_test — TCP token message        │
+│  · per-subnet endpoints    · hik_run — ISAPI audit/apply per /24    │
+│  · scoped API tokens       · ntp_test/ntp_run — SNTP, time write    │
 │  · action audit ledger     · chains next /24 after each finish      │
 └──────────────┬──────────────────┬───────────────────────────────────┘
                │                  │ redis (job queue)
 ┌──────────────▼──────────────────▼── Tier 3: Data ───────────────────┐
-│  db (PostgreSQL) — ip_assets (+syslog status) · asset_ports ·       │
-│  scan_jobs · subnet_tasks · syslog_endpoints · hik_apply_jobs ·     │
+│  db (PostgreSQL) — ip_assets (+syslog/NTP state) · asset_ports ·    │
+│  scan_jobs · subnet_tasks · syslog/ntp_endpoints · hik/ntp_jobs ·   │
 │  hik_camera_results · action_audit · api_tokens · users · v_* views │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -151,6 +172,8 @@ Open **http://localhost:8080** and sign in with `ADMIN_USERNAME` / `ADMIN_PASSWO
 1. **Scans** tab → scan your network (e.g. `192.168.1.0/24`).
 2. **Syslog** tab → receiver host/port → *Test syslog* → read the token in Kiwi → *Confirm receipt*.
 3. **Assets** tab → per-subnet *Audit* / *Apply* buttons; watch the Syslog badges update.
+4. **Assets** tab → per-subnet *Set NTP…* → server + timezone → *Test NTP server* →
+   *Audit NTP* / *Apply NTP*; watch the NTP badges turn *synced*.
 
 ## Testing without cameras
 
@@ -161,7 +184,9 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down
 ```
 
 The overlay adds four mock ISAPI devices (two Hikvision models, one Axis model, one that
-rejects authentication) and a TCP syslog receiver that records every line. The E2E suite
+rejects authentication), a TCP syslog receiver that records every line, an answering mock
+NTP server (stratum 2) and a black-hole one (dropped UDP — the readiness test must fail
+against it). The E2E suite
 walks the full lifecycle and asserts the gate cannot be bypassed (locked → 423, wrong token
 → re-test, apply → read-back, badges, scopes, audit ledger).
 
@@ -174,7 +199,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 |---|---|---|
 | POST | `/api/auth/login` | Get JWT |
 | POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` | Discovery jobs |
-| GET | `/api/assets?q=&alive=&syslog=&subnet=&sort=&dir=` | Inventory search (`syslog`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`not_hikvision`) |
+| GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`not_hikvision`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
 | PATCH | `/api/assets/{id}` | `{"camera_vendor": "hikvision" | "none" | null}` — manual classification (audited); planned vendors are rejected until their engine ships |
@@ -183,6 +208,10 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | POST | `/api/syslog/endpoint/confirm` | `{"token": "…"}` — unlock with the token seen on the receiver |
 | POST | `/api/syslog/jobs` | `{"subnet", "mode": "audit|apply|deviceinfo", "confirm": "APPLY", "camera_username", "camera_password"}` — audit/apply return 423 unless verified; `deviceinfo` is the read-only enrichment (model/firmware/serial) and needs no verification |
 | GET | `/api/syslog/jobs[/{id}]` | Run history / per-camera results |
+| GET/PUT/DELETE | `/api/ntp/endpoint?subnet=…` | Read / set / remove the subnet's NTP server + enforced timezone (any change re-locks its gate) |
+| POST | `/api/ntp/test` | `{"subnet"}` — one SNTP query; the gate opens only on an answered query |
+| POST | `/api/ntp/jobs` | `{"subnet", "mode": "audit|apply", "confirm": "APPLY", "camera_username", "camera_password"}` — 423 unless that subnet's NTP server answered a test |
+| GET | `/api/ntp/jobs[/{id}]` | NTP run history / per-camera results |
 | POST/GET/DELETE | `/api/tokens[/{id}]` | Mint (shown once) / list / revoke scoped API tokens |
 
 ## Security notes
@@ -212,10 +241,12 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
   Bosch and Panasonic are registered as **planned** vendors: they appear in the classification
   dropdown (disabled) and in the schema vocabulary, awaiting their own engines (their cameras
   don't speak Hikvision ISAPI) — that's the next investigation phase. Each vendor engine owns
-  every credentialed operation for its cameras: syslog today, **NTP configuration next**
-  (the gate/audit/apply/job machinery is already generic enough to host it).
+  every credentialed operation for its cameras: syslog and NTP time sync are live.
 - Syslog *transport* is not switched (validated camera schemas have no such field — same
   finding as the original PowerShell tool); cameras set to UDP keep their transport selector.
+- The NTP readiness test needs **outbound UDP/123 (or the configured port)** from the worker
+  container to the NTP server. Strict by design: if the worker cannot see an answer, the
+  subnet's cameras are not reconfigured — even if the cameras themselves could reach it.
 - Single-admin auth + scoped tokens; no multi-user RBAC yet.
 
 ## Development

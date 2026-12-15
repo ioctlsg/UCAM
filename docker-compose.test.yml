@@ -52,3 +52,28 @@ services:
       - ./tests:/tests:ro
     ports:
       - "127.0.0.1:8081:8081"  # E2E script reads received lines from the host
+
+  # NTP readiness test targets: one answering server, one black hole.
+  # Port 1123 because the image runs unprivileged (can't bind UDP/123);
+  # the endpoint form takes the port, so the flow under test is identical.
+  mock-ntp:
+    build: ./api
+
+    command: ["python", "mock_ntp.py"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_NTP_STRATUM: "2"
+      MOCK_NTP_PORT: "1123"
+
+  mock-ntp-dead:
+    build: ./api
+
+    command: ["python", "mock_ntp.py"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_NTP_SILENT: "1"
+      MOCK_NTP_PORT: "1123"

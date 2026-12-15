@@ -79,6 +79,14 @@ def main():
     sh(COMPOSE + ["restart", "mock-cam1", "mock-cam2", "mock-cam3-axis", "mock-cam4-authfail", "mock-syslog"])
     time.sleep(5)
 
+    # reset app-side gate/job state (action_audit is append-only and kept)
+    psql(
+        "DELETE FROM hik_camera_results; DELETE FROM ntp_camera_results;"
+        " DELETE FROM hik_apply_jobs; DELETE FROM ntp_jobs;"
+        " DELETE FROM syslog_endpoints; DELETE FROM ntp_endpoints;"
+        " DELETE FROM api_tokens WHERE name = 'e2e-readonly';"
+    )
+
     # --- login ---
     _, me = api("POST", "/auth/login", json={"username": "admin", "password": "admin"})
     tok = me["access_token"]
@@ -107,6 +115,7 @@ def main():
         f"('{cams['axis']}', TRUE, 'AXIS Communications')"
         " ON CONFLICT (ip) DO UPDATE SET alive = TRUE, vendor = EXCLUDED.vendor,"
         " camera_vendor = NULL, syslog_status = NULL, syslog_server = NULL,"
+        " ntp_status = NULL, ntp_server = NULL,"
         " device_model = NULL, firmware_version = NULL, serial_number = NULL,"
         " device_checked_at = NULL;"
         + "".join(
@@ -121,14 +130,14 @@ def main():
         _, page = api("GET", f"/assets?subnet={subnet}", tok)
         return {a["ip"]: a for a in page["items"]}
 
-    def run_job(mode, **extra):
-        _, job = api("POST", "/syslog/jobs", tok, json={
+    def run_job(mode, jobs="/syslog/jobs", **extra):
+        _, job = api("POST", jobs, tok, json={
             "subnet": subnet, "mode": mode,
             "camera_username": "admin", "camera_password": "whatever", **extra,
         })
-        job = wait_for(lambda: next((j for j in api("GET", "/syslog/jobs", tok)[1] if j["id"] == job["id"]
+        job = wait_for(lambda: next((j for j in api("GET", jobs, tok)[1] if j["id"] == job["id"]
                                      and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
-        _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+        _, detail = api("GET", f"{jobs}/{job['id']}", tok)
         return job, detail
 
     # --- THE core rule: strong Hik scan signals, no selection -> engine idle ---
@@ -241,6 +250,88 @@ def main():
     st = {r["ip"]: r["status"] for r in detail["results"]}
     check("re-audit sees AlreadyConfigured", st.get(cams["cam1"]) == "AlreadyConfigured", json.dumps(st))
 
+    # --- NTP: per-subnet gate. Nothing is pushed until the NTP server itself answers ---
+    ntp_ip = container_ip("ucam-mock-ntp-1")
+    dead_ip = container_ip("ucam-mock-ntp-dead-1")
+    ntp_port = 1123  # unprivileged port inside the mock container
+    print("ntp ips:", ntp_ip, "dead:", dead_ip)
+    assert ntp_ip and dead_ip, "mock NTP containers missing"
+
+    def ntp_ep():
+        return api("GET", "/ntp/endpoint?subnet=" + subnet, tok)[1]["endpoint"]
+
+    code, _ = api("POST", "/ntp/jobs", tok, expect=(423,),
+                  json={"subnet": subnet, "mode": "audit", "camera_username": "admin", "camera_password": "x"})
+    check("NTP job blocked with no endpoint configured (423)", code == 423)
+
+    # a black-holed server (UDP dropped) must FAIL the readiness test — strict, no override
+    api("PUT", "/ntp/endpoint", tok,
+        json={"subnet": subnet, "host": dead_ip, "port": ntp_port, "timezone": "SGT-8:00:00"})
+    api("POST", "/ntp/test", tok, json={"subnet": subnet})
+    settled = wait_for(lambda: ntp_ep()["status"]
+                       if ntp_ep()["status"] != "unverified" else None)
+    check("black-hole NTP server fails the readiness test", settled == "failed", str(settled))
+    code, _ = api("POST", "/ntp/jobs", tok, expect=(423,),
+                  json={"subnet": subnet, "mode": "audit", "camera_username": "admin", "camera_password": "x"})
+    check("gate stays locked after failed readiness test (423)", code == 423)
+
+    # the real mock responder: verified on an answered SNTP query, evidence visible
+    api("PUT", "/ntp/endpoint", tok,
+        json={"subnet": subnet, "host": ntp_ip, "port": ntp_port, "timezone": "SGT-8:00:00"})
+    e = ntp_ep()
+    check("changing the NTP address resets the gate", e["status"] == "unverified")
+    api("POST", "/ntp/test", tok, json={"subnet": subnet})
+    settled = wait_for(lambda: ntp_ep()["status"] if ntp_ep()["status"] != "unverified" else None)
+    check("answered SNTP query unlocks the subnet's gate", settled == "verified", str(settled))
+    e = ntp_ep()
+    check("readiness evidence exposed (stratum 2 answer)",
+          e["test_result"] and e["test_result"]["stratum"] == 2, json.dumps(e["test_result"]))
+
+    job, detail = run_job("audit", jobs="/ntp/jobs")
+    check("NTP audit job completed", job["status"] == "completed")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("NTP audit: selected cams WouldChange (manual time today)",
+          st.get(cams["cam1"]) == "WouldChange" and st.get(cams["cam2"]) == "WouldChange", json.dumps(st))
+    check("NTP audit: Axis declines NotHikvision", st.get(cams["axis"]) == "NotHikvision")
+    check("NTP audit: auth-fail cam flagged", st.get(cams["noauth"]) == "AuthenticationFailed")
+
+    code, _ = api("POST", "/ntp/jobs", tok, expect=(422,),
+                  json={"subnet": subnet, "mode": "apply", "camera_username": "admin", "camera_password": "pw"})
+    check("NTP apply without typed APPLY rejected", code == 422)
+
+    job, detail = run_job("apply", jobs="/ntp/jobs", confirm="APPLY")
+    check("NTP apply job completed", job["status"] == "completed", json.dumps(job))
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("NTP apply: ConfiguredVerified",
+          st.get(cams["cam1"]) == "ConfiguredVerified" and st.get(cams["cam2"]) == "ConfiguredVerified", json.dumps(st))
+    t1 = mock_state("ucam-mock-cam1-1")["time"]
+    check("camera actually NTP-syncs to the subnet server, tz enforced",
+          t1["timeMode"] == "NTP" and t1["primaryNTPServer"] == ntp_ip and t1["timeZone"] == "SGT-8:00:00"
+          and t1["enabledDST"] == "false", json.dumps(t1))
+    job, detail = run_job("audit", jobs="/ntp/jobs")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("NTP re-audit sees AlreadyConfigured", st.get(cams["cam1"]) == "AlreadyConfigured", json.dumps(st))
+
+    # enforced timezone is part of the desired state: changing it re-locks + WouldChange
+    api("PUT", "/ntp/endpoint", tok,
+        json={"subnet": subnet, "host": ntp_ip, "port": ntp_port, "timezone": "GMT+0:00:00"})
+    e = ntp_ep()
+    check("changing the enforced timezone re-locks the gate", e["status"] == "unverified")
+    api("POST", "/ntp/test", tok, json={"subnet": subnet})
+    wait_for(lambda: ntp_ep()["status"] == "verified" or None)
+    job, detail = run_job("audit", jobs="/ntp/jobs")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("timezone change detected as WouldChange", st.get(cams["cam1"]) == "WouldChange", json.dumps(st))
+    job, _ = run_job("apply", jobs="/ntp/jobs", confirm="APPLY")
+    t1 = mock_state("ucam-mock-cam1-1")["time"]
+    check("re-apply pushes the new timezone", t1["timeZone"] == "GMT+0:00:00", json.dumps(t1))
+
+    _, page = api("GET", f"/assets?subnet={subnet}&ntp=configured", tok)
+    ips = {a["ip"] for a in page["items"]}
+    check("assets list filters by ntp_status", {cams["cam1"], cams["cam2"]} <= ips, str(ips))
+    r = requests.get(BASE + "/assets/export", headers={"Authorization": "Bearer " + tok}, timeout=30)
+    check("CSV export carries NTP columns", "ntp_status" in r.text and "SGT" not in r.text and "GMT+0:00:00" in r.text)
+
     # --- vendor dropdown: registry, planned vendors, de-classification ---
     _, vend = api("GET", "/assets/vendors", tok)
     vmap = {v["code"]: v for v in vend}
@@ -296,6 +387,7 @@ def main():
     # --- audit ledger recorded the journey ---
     rows = psql("SELECT action FROM action_audit ORDER BY id")
     for action in ("syslog.endpoint.set", "syslog.test", "syslog.confirm", "hik.audit", "hik.apply",
+                   "ntp.endpoint.set", "ntp.test", "ntp.audit", "ntp.apply",
                    "token.create", "asset.vendor_set"):
         check(f"audit ledger has {action}", action in rows)
 

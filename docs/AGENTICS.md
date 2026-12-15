@@ -9,11 +9,11 @@ when (and whether) to adopt [NVIDIA Auto Ontology](https://github.com/NVIDIA/aut
 | Piece | Where | Why it matters later |
 |---|---|---|
 | Documented schema | `db/init/*.sql` — `COMMENT ON TABLE/COLUMN` everywhere | Ontology compilers (Auto Ontology's Postgres connector harvests Postgres comments) and text-to-SQL agents read meaning from the database itself |
-| Curated read views | `db/init/03-agent.sql` — `v_assets`, `v_subnets`, `v_camera_syslog_state`, `v_scan_jobs`, `v_syslog_endpoints` | Agents read governed views, never base tables; column names are business vocabulary (`ip_address`, `is_alive`, `first_observed_at`) |
-| `ucam_agent` role | `03-agent.sql` (created `NOLOGIN`, no password in Git) | Give an analytics runtime `ALTER ROLE ucam_agent PASSWORD …`; its reach is exactly the five views |
+| Curated read views | `db/init/03-agent.sql` (+ NTP views in `04-ntp.sql`) — `v_assets`, `v_subnets`, `v_camera_syslog_state`, `v_camera_ntp_state`, `v_scan_jobs`, `v_syslog_endpoints`, `v_ntp_endpoints` | Agents read governed views, never base tables; column names are business vocabulary (`ip_address`, `is_alive`, `first_observed_at`) |
+| `ucam_agent` role | `03-agent.sql` (created `NOLOGIN`, no password in Git) | Give an analytics runtime `ALTER ROLE ucam_agent PASSWORD …`; its reach is exactly the curated read views |
 | Scoped API tokens | `api_tokens` table + `/api/tokens` | An agent authenticates as itself (`token:<name>` in the audit ledger) with only the scopes it needs: `read`, `scan`, `syslog_apply` |
 | Audit ledger | `action_audit` table | Every consequential action is already append-logged with actor + target; agent actions slot in as new actors without schema change |
-| Hard write gates | syslog verification gate (423), typed `APPLY`, human-only endpoint changes | The dangerous paths cannot be unlocked by a token — an agent inherits the same lock as a human operator |
+| Hard write gates | syslog gate + per-subnet NTP readiness gate (423), typed `APPLY`, human-only endpoint changes | The dangerous paths cannot be unlocked by a token — an agent inherits the same lock as a human operator |
 
 ## Deliberately NOT in v1
 
