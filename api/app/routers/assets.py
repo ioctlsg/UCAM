@@ -40,6 +40,19 @@ HIK_RESOLVED_EXPR = "coalesce(a.camera_vendor, '') = 'hikvision'"
 # Any vendor with a shipped engine (rollups, enrichment counts, job targeting).
 SELECTED_ENGINE_EXPR = "coalesce(a.camera_vendor, '') IN ('hikvision', 'axis')"
 
+# Virtual-device SUGGESTION from scan data only (like the Hik hint): well-known
+# hypervisor OUIs, or a locally-administered MAC (2nd-least-significant bit of
+# the first octet — the 2nd hex digit 2/3/6/7/a/b/e/f — e.g. QEMU 52:54:00,
+# Docker 02:42:xx). It only decorates the UI; is_virtual is set by humans only.
+VIRTUAL_MAC_EXPR = """(
+    a.mac IS NOT NULL AND (
+        lower(a.mac) LIKE ANY (ARRAY['00:05:69:%%','00:0c:29:%%','00:50:56:%%','00:1c:14:%%',
+                                     '00:15:5d:%%','00:0d:3a:%%','00:16:3e:%%','08:00:27:%%',
+                                     '52:54:00:%%','00:1c:42:%%','00:21:50:%%'])
+        OR substring(lower(a.mac) FROM 2 FOR 1) IN ('2','3','6','7','a','b','e','f')
+    )
+)"""
+
 SELECT_ASSETS = f"""
 SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.alive, a.syslog_status, a.syslog_server, a.ntp_status, a.ntp_server,
@@ -47,8 +60,12 @@ SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.device_model, a.firmware_version, a.firmware_release_date, a.serial_number,
        a.hardware_version, a.device_type, a.device_checked_at,
        a.camera_vendor,
+       a.description, a.lat, a.lng, a.is_virtual, a.runs_on_id,
+       (SELECT host(h.ip) FROM ip_assets h WHERE h.id = a.runs_on_id) AS runs_on_ip,
+       (SELECT count(*) FROM ip_assets v WHERE v.runs_on_id = a.id) AS hosted_count,
        {HIK_RESOLVED_EXPR} AS hik_candidate,
        (a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}) AS hik_suggested,
+       {VIRTUAL_MAC_EXPR} AS virtual_suggested,
        ({RTSP_EXPR} OR a.camera_vendor IS NOT NULL) AS camera_asset,
        COALESCE(
            string_agg(
@@ -61,7 +78,8 @@ LEFT JOIN asset_ports p ON p.asset_id = a.id
 """
 
 
-def _where(q: str | None, alive: bool | None, syslog: str | None = None, ntp: str | None = None):
+def _where(q: str | None, alive: bool | None, syslog: str | None = None, ntp: str | None = None,
+           geo: str | None = None, virtual: str | None = None):
     clauses, params = [], []
     if q:
         clauses.append(
@@ -82,6 +100,16 @@ def _where(q: str | None, alive: bool | None, syslog: str | None = None, ntp: st
     elif ntp:
         clauses.append("a.ntp_status = %s")
         params.append(ntp)
+    if geo == "missing":
+        clauses.append("a.lat IS NULL")
+    elif geo == "set":
+        clauses.append("a.lat IS NOT NULL")
+    if virtual == "virtual":
+        clauses.append("a.is_virtual")
+    elif virtual == "physical":
+        clauses.append("NOT a.is_virtual")
+    elif virtual == "unhosted":
+        clauses.append("a.is_virtual AND a.runs_on_id IS NULL")
     return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
 
 
@@ -162,14 +190,21 @@ def list_assets(
     q: str | None = Query(default=None, description="Search IP / hostname / MAC / vendor"),
     alive: bool | None = None,
     subnet: str | None = Query(default=None, description="Restrict to a CIDR, e.g. 10.0.5.0/24"),
-    syslog: str | None = Query(default=None, description="Filter: none|configured|would_change|needs_review|failed|not_hikvision|not_axis"),
-    ntp: str | None = Query(default=None, description="NTP filter: none|configured|would_change|needs_review|failed|not_hikvision|not_axis"),
+    syslog: str | None = Query(default=None, description="Filter: none|configured|would_change|needs_review|failed|not_hikvision|not_axis|no_credentials"),
+    ntp: str | None = Query(default=None, description="NTP filter: none|configured|would_change|needs_review|failed|not_hikvision|not_axis|no_credentials"),
+    geo: str | None = Query(default=None, description="Location filter: missing|set"),
+    virtual: str | None = Query(default=None, description="Device filter: virtual|physical|unhosted (virtual without a host tag)"),
+    runs_on: str | None = Query(default=None, description="Only VMs hosted on this asset IP"),
     sort: str = Query(default="last_seen"),
     dir: str = Query(default="desc"),
     limit: int = Query(default=50, le=500),
     offset: int = Query(default=0, ge=0),
 ):
-    where, params = _where(q, alive, syslog, ntp)
+    where, params = _where(q, alive, syslog, ntp, geo, virtual)
+    if runs_on:
+        where = (where + " AND " if where else "WHERE ") + \
+            "a.runs_on_id = (SELECT id FROM ip_assets WHERE ip = %s::inet)"
+        params.append(runs_on)
     net = _check_subnet(subnet)
     if net:
         where = (where + " AND " if where else "WHERE ") + "a.ip <<= %s::cidr"
@@ -190,9 +225,11 @@ def export_assets(
     subnet: str | None = None,
     syslog: str | None = None,
     ntp: str | None = None,
+    geo: str | None = None,
+    virtual: str | None = None,
 ):
     """Download the inventory as CSV. Honours the same filters as the list view."""
-    where, params = _where(q, alive, syslog, ntp)
+    where, params = _where(q, alive, syslog, ntp, geo, virtual)
     net = _check_subnet(subnet)
     if net:
         where = (where + " AND " if where else "WHERE ") + "a.ip <<= %s::cidr"
@@ -200,7 +237,8 @@ def export_assets(
     rows = query(f"{SELECT_ASSETS} {where} GROUP BY a.id ORDER BY a.ip::inet", params)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "ntp_status", "ntp_server", "services", "first_seen", "last_seen"])
+    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "description", "lat", "lng",
+                     "virtual", "runs_on_ip", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "ntp_status", "ntp_server", "services", "first_seen", "last_seen"])
     for a in rows:
         writer.writerow(
             [
@@ -210,6 +248,11 @@ def export_assets(
                 a["hostname"] or "",
                 a["os_guess"] or "",
                 "yes" if a["alive"] else "no",
+                a["description"] or "",
+                "" if a["lat"] is None else a["lat"],
+                "" if a["lng"] is None else a["lng"],
+                "yes" if a["is_virtual"] else "",
+                a["runs_on_ip"] or "",
                 a["camera_vendor"] or "",
                 a["device_model"] or "",
                 a["firmware_version"] or "",
@@ -244,31 +287,111 @@ def list_vendors(principal: dict = Depends(require_scope("read"))):
     )
 
 
-class VendorBody(BaseModel):
-    camera_vendor: str | None  # null = not chosen yet (suggestion only); 'none' = not a camera
+class DetailsBody(BaseModel):
+    camera_vendor: str | None = None  # null = not chosen yet (suggestion only); 'none' = not a camera
+    description: str | None = None    # "" or null clears
+    lat: float | None = None
+    lng: float | None = None
+    is_virtual: bool | None = None
+    runs_on_id: int | None = None     # host asset (inventory-only)
 
 
 @router.patch("/{asset_id}")
-def set_vendor(asset_id: int, body: VendorBody, principal: dict = Depends(require_scope("syslog_apply"))):
-    """Classify an asset's camera vendor manually; persists across re-scans."""
-    asset = query("SELECT id, host(ip) AS ip, camera_vendor FROM ip_assets WHERE id = %s", (asset_id,), one=True)
+def update_asset(asset_id: int, body: DetailsBody, principal: dict = Depends(require_scope("syslog_apply"))):
+    """Update an asset: camera classification and/or operator metadata
+    (description, WGS84 position, virtual-device host tag). Field-level:
+    only keys present in the body are touched — 'camera_vendor' alone keeps
+    working exactly as before."""
+    given = body.model_fields_set
+    asset = query(
+        "SELECT id, host(ip) AS ip, camera_vendor, lat, lng, is_virtual, runs_on_id"
+        " FROM ip_assets WHERE id = %s",
+        (asset_id,), one=True,
+    )
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
-    v = (body.camera_vendor or "").strip().lower() or None
-    if v is not None and v != "none":
-        reg = query(
-            "SELECT engine FROM camera_vendor_registry WHERE code = %s", (v,), one=True
-        )
-        if reg is None:
-            raise HTTPException(status_code=422, detail=f"Unknown vendor '{v}'")
-        if not reg["engine"]:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Vendor '{v}' is planned but has no engine yet; classification unlocks when one ships",
-            )
-    execute("UPDATE ip_assets SET camera_vendor = %s WHERE id = %s", (v, asset_id))
-    audit(principal["actor"], "asset.vendor_set", asset["ip"], v or "unselected")
-    return {"id": asset_id, "ip": asset["ip"], "camera_vendor": v}
+
+    updates, notes = {}, []
+
+    if "camera_vendor" in given:
+        v = (body.camera_vendor or "").strip().lower() or None
+        if v is not None and v != "none":
+            reg = query("SELECT engine FROM camera_vendor_registry WHERE code = %s", (v,), one=True)
+            if reg is None:
+                raise HTTPException(status_code=422, detail=f"Unknown vendor '{v}'")
+            if not reg["engine"]:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Vendor '{v}' is planned but has no engine yet; classification unlocks when one ships",
+                )
+        updates["camera_vendor"] = v
+        notes.append(f"vendor={v or 'unselected'}")
+
+    if "description" in given:
+        desc = (body.description or "").strip() or None
+        if desc and len(desc) > 4000:
+            raise HTTPException(status_code=422, detail="description too long (max 4000 chars)")
+        updates["description"] = desc
+        notes.append("description")
+
+    if "lat" in given or "lng" in given:
+        lat = body.lat if "lat" in given else float(asset["lat"]) if asset["lat"] is not None else None
+        lng = body.lng if "lng" in given else float(asset["lng"]) if asset["lng"] is not None else None
+        if (lat is None) != (lng is None):
+            raise HTTPException(status_code=422, detail="lat and lng must be set (or cleared) together")
+        if lat is not None:
+            if not (-90 <= lat <= 90):
+                raise HTTPException(status_code=422, detail="lat must be between -90 and 90")
+            if not (-180 <= lng <= 180):
+                raise HTTPException(status_code=422, detail="lng must be between -180 and 180")
+        updates["lat"], updates["lng"] = lat, lng
+        notes.append(f"geo={lat},{lng}" if lat is not None else "geo cleared")
+
+    if "is_virtual" in given or "runs_on_id" in given:
+        virt = body.is_virtual if "is_virtual" in given else asset["is_virtual"]
+        if "runs_on_id" in given and body.runs_on_id is not None:
+            if not virt:
+                raise HTTPException(
+                    status_code=422,
+                    detail="a host can only be tagged on a virtual device: set is_virtual first",
+                )
+            if body.runs_on_id == asset_id:
+                raise HTTPException(status_code=422, detail="an asset cannot host itself")
+            host = query("SELECT id FROM ip_assets WHERE id = %s", (body.runs_on_id,), one=True)
+            if host is None:
+                raise HTTPException(status_code=422, detail="host asset not found in the inventory")
+            # walk up the chain: hosting must stay a tree (cycles have no physics)
+            cur, depth = body.runs_on_id, 0
+            while cur is not None and depth < 32:
+                if cur == asset_id:
+                    raise HTTPException(status_code=422, detail="hosting cycle: that asset already runs on this one")
+                row = query("SELECT runs_on_id FROM ip_assets WHERE id = %s", (cur,), one=True)
+                cur = row["runs_on_id"] if row else None
+                depth += 1
+            updates["runs_on_id"] = body.runs_on_id
+            notes.append(f"runs_on={body.runs_on_id}")
+        else:
+            updates["runs_on_id"] = None
+            if "runs_on_id" in given:
+                notes.append("host cleared")
+        if not virt:
+            updates["runs_on_id"] = None  # a physical device hosts nothing, by definition
+        if "is_virtual" in given:
+            updates["is_virtual"] = bool(virt)
+            notes.append(f"virtual={bool(virt)}")
+
+    if not updates:
+        return {"id": asset_id, "ip": asset["ip"], "unchanged": True}
+    cols = ", ".join(f"{k} = %s" for k in updates)
+    execute(f"UPDATE ip_assets SET {cols} WHERE id = %s", list(updates.values()) + [asset_id])
+    # vendor classification keeps its own long-standing ledger verb; operator
+    # metadata (geo / description / host tag) is recorded as asset.details.
+    if "camera_vendor" in updates:
+        audit(principal["actor"], "asset.vendor_set", asset["ip"], f"vendor={updates['camera_vendor'] or 'unselected'}")
+    if set(updates) - {"camera_vendor"}:
+        audit(principal["actor"], "asset.details", asset["ip"],
+              ", ".join(n for n in notes if not n.startswith("vendor=")))
+    return {"id": asset_id, "ip": asset["ip"], **{k: updates[k] for k in updates}}
 
 
 @router.get("/{asset_id}")
@@ -276,7 +399,8 @@ def get_asset(asset_id: int, principal: dict = Depends(require_scope("read"))):
     asset = query(
         "SELECT id, host(ip) AS ip, mac, vendor, hostname, os_guess, alive, first_seen, last_seen, last_job_id,"
         " device_model, firmware_version, firmware_release_date, serial_number, hardware_version,"
-        " device_type, device_checked_at, syslog_status, syslog_server"
+        " device_type, device_checked_at, syslog_status, syslog_server,"
+        " description, lat, lng, is_virtual, runs_on_id"
         " FROM ip_assets WHERE id = %s",
         (asset_id,),
         one=True,

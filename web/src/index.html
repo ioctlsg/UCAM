@@ -70,6 +70,17 @@
         <option value="not_hikvision">Not Hikvision</option>
         <option value="not_axis">Not Axis</option>
       </select>
+      <select id="asset-geo">
+        <option value="">Location: any</option>
+        <option value="set">Has coordinates</option>
+        <option value="missing">No coordinates</option>
+      </select>
+      <select id="asset-virtual">
+        <option value="">Device: any</option>
+        <option value="physical">Physical only</option>
+        <option value="virtual">Virtual only</option>
+        <option value="unhosted">Virtual, host not set</option>
+      </select>
       <button id="asset-refresh" class="ghost">Refresh</button>
       <button id="asset-export" class="ghost">Export CSV</button>
     </section>
@@ -107,6 +118,7 @@
           <th>Alive</th>
           <th>Syslog</th>
           <th>NTP</th>
+          <th>Site</th>
           <th class="sortable" data-sort="last_seen">Last seen <span class="arr"></span></th>
         </tr></thead>
         <tbody></tbody>
@@ -334,6 +346,34 @@
       <div class="toolbar" style="justify-content:flex-end;margin:0">
         <button id="vault-modal-cancel" class="ghost">Cancel</button>
         <button id="vault-save" class="primary">Save to vault</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Asset details dialog: description, WGS84 position, virtual→host tag -->
+  <div id="asset-modal" class="modal hidden">
+    <div class="modal-card card">
+      <h2>Asset details — <span id="am-title" class="mono"></span></h2>
+      <p class="muted">Operator metadata: the scanner never writes these, so re-scans never overwrite them.</p>
+      <div class="modal-fields">
+        <textarea id="am-desc" rows="3" placeholder="Description: what this device is, where it sits, why it matters…" style="width:100%"></textarea>
+        <div class="toolbar" style="margin:0;gap:10px">
+          <input id="am-lat" placeholder="Latitude, e.g. 1.3521" style="flex:1">
+          <input id="am-lng" placeholder="Longitude, e.g. 103.8198" style="flex:1">
+        </div>
+        <p class="small">
+          <label><input type="checkbox" id="am-virtual"> This device is virtual (VM / container)</label>
+        </p>
+        <div class="hidden" id="am-host-row">
+          <label class="small" for="am-host">Runs on (host asset):</label>
+          <select id="am-host" style="width:100%"></select>
+        </div>
+        <p class="small" id="am-virtual-hint"></p>
+      </div>
+      <p id="am-error" class="error"></p>
+      <div class="toolbar" style="justify-content:flex-end;margin:0">
+        <button id="am-cancel" class="ghost">Cancel</button>
+        <button id="am-save" class="primary">Save</button>
       </div>
     </div>
   </div>

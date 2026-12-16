@@ -71,6 +71,8 @@ $$(".tab").forEach((b) => b.addEventListener("click", () => { if (!b.disabled) s
 /* ---------- assets (subnet-grouped landing + flat list) ---------- */
 let mode = localStorage.getItem("ucam_mode") || "subnets"; // 'subnets' | 'list'
 let subnetFilter = null;
+let hostedFilter = null; // show only the VMs hosted on this asset IP
+let lastAssets = {}; // ip -> row, for the details dialog
 let sort = "last_seen", dir = "desc";
 let snetPage = 0, snetSort = "ip", snetDir = "asc";
 
@@ -85,11 +87,16 @@ function filters() {
   const alive = $("#asset-alive").value;
   const syslog = $("#asset-syslog").value;
   const ntp = $("#asset-ntp").value;
+  const geo = $("#asset-geo").value;
+  const virt = $("#asset-virtual").value;
   let s = "";
   if (q) s += "&q=" + q;
   if (alive) s += "&alive=" + alive;
   if (syslog) s += "&syslog=" + syslog;
   if (ntp) s += "&ntp=" + ntp;
+  if (geo) s += "&geo=" + geo;
+  if (virt) s += "&virtual=" + virt;
+  if (hostedFilter) s += "&runs_on=" + encodeURIComponent(hostedFilter);
   return s;
 }
 function setArrows(tableSel, active) {
@@ -105,7 +112,7 @@ function setModeButtons() {
 
 function refreshAssetView() {
   stopPolling();
-  const grouped = mode === "subnets" && !subnetFilter;
+  const grouped = mode === "subnets" && !subnetFilter && !hostedFilter;
   $("#subnets-wrap").classList.toggle("hidden", !grouped);
   $("#assets-wrap").classList.toggle("hidden", grouped);
   const crumb = $("#subnet-crumb");
@@ -116,6 +123,13 @@ function refreshAssetView() {
       subnetFilter = null;
       mode = "subnets";
       setModeButtons();
+      refreshAssetView();
+    };
+  } else if (hostedFilter) {
+    crumb.classList.remove("hidden");
+    crumb.innerHTML = `Virtual devices hosted on <b class="mono">${hostedFilter}</b> <button class="ghost" id="crumb-back">← back</button>`;
+    $("#crumb-back").onclick = () => {
+      hostedFilter = null;
       refreshAssetView();
     };
   } else {
@@ -156,6 +170,7 @@ async function refreshSubnets() {
       tr.addEventListener("click", (e) => {
         if (e.target.classList.contains("hik-btn") || e.target.closest(".ntp-btn, .ntp-run-btn")) return;
         subnetFilter = tr.dataset.subnet;
+        hostedFilter = null;
         page = 0;
         setModeButtons();
         refreshAssetView();
@@ -189,6 +204,8 @@ async function refreshAssets() {
     const data = await api(
       `/assets?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}&sort=${sort}&dir=${dir}${sub}${filters()}`
     );
+    lastAssets = {};
+    data.items.forEach((a) => (lastAssets[a.ip] = a));
     const tbody = $("#assets-table tbody");
     tbody.innerHTML = data.items
       .map(
@@ -203,11 +220,13 @@ async function refreshAssets() {
         <td>${badge(a.alive, "up", "down")}</td>
         <td>${syslogBadge(a.syslog_status, a.syslog_server)}</td>
         <td>${ntpBadge(a.ntp_status, a.ntp_server)}</td>
+        <td>${siteCell(a)}</td>
         <td class="small">${fmtTime(a.last_seen)}</td>
       </tr>`
       )
       .join("");
     bindVendorSelects(tbody);
+    bindSiteCells(tbody);
     const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
     $("#page-info").textContent = `${data.total} assets — page ${page + 1} / ${pages}`;
     setArrows("#assets-table", { key: sort, dir });
@@ -215,6 +234,103 @@ async function refreshAssets() {
     console.error(err);
   }
 }
+
+/* ---------- site metadata: geo, description, virtual→host chips ---------- */
+const escAttr = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+
+function siteCell(a) {
+  const bits = [];
+  if (a.lat !== null && a.lat !== undefined)
+    bits.push(`<span class="badge ok" title="${escAttr(`${a.lat}, ${a.lng}${a.description ? " — " + a.description : ""}`)}">📍</span>`);
+  else if (a.description)
+    bits.push(`<span class="badge na" title="${escAttr(a.description)}">📝</span>`);
+  if (a.is_virtual) {
+    bits.push(a.runs_on_ip
+      ? `<span class="badge run vm-host" data-ip="${a.runs_on_ip}" title="virtual device — hosted on ${a.runs_on_ip} (click to open the host)">VM → ${a.runs_on_ip}</span>`
+      : '<span class="badge off" title="virtual device, host not tagged — set it in Details">VM → ?</span>');
+  } else if (a.virtual_suggested) {
+    bits.push('<span class="badge na" title="the MAC range looks like a hypervisor — confirm and tag it in Details">≈ virtual?</span>');
+  }
+  if (a.hosted_count > 0)
+    bits.push(`<span class="badge run vm-list" data-ip="${a.ip}" title="${a.hosted_count} virtual device(s) run on this asset — click to list them">hosts ${a.hosted_count}</span>`);
+  bits.push(`<button class="ghost am-btn" data-id="${a.id}" title="description, position, virtual host">✎</button>`);
+  return bits.join(" ");
+}
+
+function bindSiteCells(scope) {
+  scope.querySelectorAll(".am-btn").forEach((b) =>
+    b.addEventListener("click", () => openAssetModal(parseInt(b.dataset.id, 10)))
+  );
+  scope.querySelectorAll(".vm-list").forEach((ch) =>
+    ch.addEventListener("click", () => { hostedFilter = ch.dataset.ip; refreshAssetView(); })
+  );
+  scope.querySelectorAll(".vm-host").forEach((ch) =>
+    ch.addEventListener("click", () => {
+      $("#asset-search").value = ch.dataset.ip;
+      page = snetPage = 0;
+      refreshAssetView();
+    })
+  );
+}
+
+let assetModalId = null;
+async function openAssetModal(id) {
+  const a = Object.values(lastAssets).find((x) => x.id === id);
+  if (!a) return;
+  assetModalId = id;
+  $("#am-title").textContent = a.ip;
+  $("#am-desc").value = a.description || "";
+  $("#am-lat").value = a.lat ?? "";
+  $("#am-lng").value = a.lng ?? "";
+  $("#am-virtual").checked = !!a.is_virtual;
+  $("#am-error").textContent = "";
+  $("#asset-modal").classList.remove("hidden");
+  // host picker: another discovered asset, never the asset itself
+  try {
+    const inv = await api("/assets?limit=500&offset=0&sort=ip&dir=asc&alive=true");
+    $("#am-host").innerHTML =
+      '<option value="">— not set —</option>' +
+      inv.items
+        .filter((x) => x.id !== id)
+        .map((x) => `<option value="${x.id}"${a.runs_on_id === x.id ? " selected" : ""}>${x.ip}${x.hostname ? " (" + escAttr(x.hostname) + ")" : ""}</option>`)
+        .join("");
+  } catch (err) {
+    $("#am-host").innerHTML = '<option value="">— not set —</option>';
+  }
+  syncVirtualRow();
+}
+
+function syncVirtualRow() {
+  const on = $("#am-virtual").checked;
+  $("#am-host-row").classList.toggle("hidden", !on);
+  $("#am-virtual-hint").textContent = on && !$("#am-host").value
+    ? "No host selected: the asset will be tagged VM with an untagged host (VM → ?)."
+    : "";
+}
+$("#am-virtual").addEventListener("change", syncVirtualRow);
+$("#am-host").addEventListener("change", syncVirtualRow);
+$("#am-cancel").addEventListener("click", () => $("#asset-modal").classList.add("hidden"));
+$("#am-save").addEventListener("click", async () => {
+  $("#am-error").textContent = "";
+  const latRaw = $("#am-lat").value.trim();
+  const lngRaw = $("#am-lng").value.trim();
+  if (!latRaw !== !lngRaw) { $("#am-error").textContent = "lat and lng must be filled in together (or both empty)."; return; }
+  const body = {
+    description: $("#am-desc").value.trim(),
+    lat: latRaw ? Number(latRaw) : null,
+    lng: lngRaw ? Number(lngRaw) : null,
+    is_virtual: $("#am-virtual").checked,
+    runs_on_id: $("#am-virtual").checked && $("#am-host").value ? parseInt($("#am-host").value, 10) : null,
+  };
+  if (latRaw && (isNaN(body.lat) || isNaN(body.lng))) { $("#am-error").textContent = "coordinates must be numeric"; return; }
+  try {
+    await api(`/assets/${assetModalId}`, { method: "PATCH", body: JSON.stringify(body) });
+    $("#asset-modal").classList.add("hidden");
+    refreshAssets();
+  } catch (err) {
+    $("#am-error").textContent = err.message;
+  }
+});
 
 function renderStats(s) {
   $("#stats").innerHTML = [
@@ -284,6 +400,14 @@ $("#asset-syslog").addEventListener("change", () => {
   refreshAssetView();
 });
 $("#asset-ntp").addEventListener("change", () => {
+  page = snetPage = 0;
+  refreshAssetView();
+});
+$("#asset-geo").addEventListener("change", () => {
+  page = snetPage = 0;
+  refreshAssetView();
+});
+$("#asset-virtual").addEventListener("change", () => {
   page = snetPage = 0;
   refreshAssetView();
 });

@@ -108,8 +108,14 @@ def main():
     # seed the inventory with the mock cameras as alive, UNCLASSIFIED assets
     # (strong Hik scan signals on purpose: vendor string, RTSP + web ports.
     #  None of it may activate an engine until the operator selects a vendor.)
+    # Cleanup deletes the mock /24 EXPLICITLY — the suite owns 192.168.222.0/24
+    # (pinned in compose); the real estate lives in 172.20.0.0/16 and must never
+    # be touched. Wiping the whole /24 also removes rows from earlier runs whose
+    # IPs were reassigned by Docker, and the vault with them.
+    mock_ips = sorted(set(cams.values()))
     psql(
-        "DELETE FROM ip_assets WHERE ip <<= '172.20.0.0/24';"
+        f"DELETE FROM ip_assets WHERE ip <<= '{subnet}';"
+        "DELETE FROM camera_credentials;"
         "INSERT INTO ip_assets (ip, alive, vendor) VALUES "
         f"('{cams['cam1']}', TRUE, 'Hangzhou Hikvision Technology'),"
         f"('{cams['cam2']}', TRUE, 'Hangzhou Hikvision Technology'),"
@@ -119,7 +125,8 @@ def main():
         " camera_vendor = NULL, syslog_status = NULL, syslog_server = NULL,"
         " ntp_status = NULL, ntp_server = NULL,"
         " device_model = NULL, firmware_version = NULL, serial_number = NULL,"
-        " device_checked_at = NULL;"
+        " device_checked_at = NULL,"
+        " description = NULL, lat = NULL, lng = NULL, is_virtual = FALSE, runs_on_id = NULL;"
         + "".join(
             f"INSERT INTO asset_ports (asset_id, port, protocol, state) "
             f"SELECT id, {p}, 'tcp', 'open' FROM ip_assets WHERE ip = '{ip}'"
@@ -556,6 +563,91 @@ def main():
     code, _ = api("POST", "/syslog/jobs", tok, expect=(422,),
                   json={"subnet": subnet, "mode": "audit"})
     check("run with no inline and no vault coverage is rejected (422)", code == 422)
+
+    # --- asset details: description, geolocation, virtual→host tagging ---
+    _, sub_assets = api("GET", f"/assets?subnet={subnet}&limit=100", tok)
+    ids = {a["ip"]: a["id"] for a in sub_assets["items"]}
+    # operator annotates cam1 with a site note + WGS84 position
+    api("PATCH", f"/assets/{ids[cams['cam1']]}", tok,
+        json={"description": "Gate 2 dome", "lat": 1.3521, "lng": 103.8198})
+    _, a1 = api("GET", f"/assets/{ids[cams['cam1']]}", tok)
+    check("asset stores description + WGS84 position",
+          a1["description"] == "Gate 2 dome" and float(a1["lat"]) == 1.3521 and float(a1["lng"]) == 103.8198,
+          json.dumps({k: a1.get(k) for k in ("description", "lat", "lng")}))
+    # a lone latitude is legal when a longitude already exists (merge semantics)
+    # but impossible from a clean slate — that is the pair rule:
+    code, _ = api("PATCH", f"/assets/{ids[cams['cam1']]}", tok, expect=(422,),
+                  json={"lat": 91.0, "lng": 0.0})
+    check("out-of-range latitude rejected (422)", code == 422)
+    api("PATCH", f"/assets/{ids[cams['cam1']]}", tok, json={"lat": None, "lng": None})
+    code, _ = api("PATCH", f"/assets/{ids[cams['cam1']]}", tok, expect=(422,), json={"lat": 5.0})
+    check("lat without lng is rejected (422): pair rule", code == 422)
+    api("PATCH", f"/assets/{ids[cams['cam1']]}", tok, json={"lat": 1.3521, "lng": 103.8198})
+
+    # cam2 is tagged a virtual device running on cam1
+    api("PATCH", f"/assets/{ids[cams['cam2']]}", tok,
+        json={"is_virtual": True, "runs_on_id": ids[cams["cam1"]]})
+    _, a2 = api("GET", f"/assets/{ids[cams['cam2']]}", tok)
+    check("virtual device tagged to its host",
+          a2["is_virtual"] is True and a2["runs_on_id"] == ids[cams["cam1"]])
+    _, hostrow = api("GET", f"/assets?q={cams['cam1']}", tok)
+    hr = next(a for a in hostrow["items"] if a["ip"] == cams["cam1"])
+    check("host row counts its VMs (inverse runs_on)", hr["hosted_count"] == 1, str(hr["hosted_count"]))
+    _, vmrow = api("GET", f"/assets?q={cams['cam2']}", tok)
+    vr = next(a for a in vmrow["items"] if a["ip"] == cams["cam2"])
+    check("guest row reports its host ip", vr["runs_on_ip"] == cams["cam1"], str(vr["runs_on_ip"]))
+
+    # hosting graph guards
+    code, _ = api("PATCH", f"/assets/{ids[cams['cam2']]}", tok, expect=(422,),
+                  json={"is_virtual": True, "runs_on_id": ids[cams["cam2"]]})
+    check("an asset cannot host itself (422)", code == 422)
+    code, _ = api("PATCH", f"/assets/{ids[cams['cam2']]}", tok, expect=(422,),
+                  json={"is_virtual": True, "runs_on_id": 999999})
+    check("host must exist in the inventory (422)", code == 422)
+    # cam2 runs on cam1 already — pointing cam1 back at cam2 would be a cycle
+    code, _ = api("PATCH", f"/assets/{ids[cams['cam1']]}", tok, expect=(422,),
+                  json={"is_virtual": True, "runs_on_id": ids[cams["cam2"]]})
+    check("hosting cycle refused (422)", code == 422)
+    # a physical device cannot carry a host
+    code, _ = api("PATCH", f"/assets/{ids[cams['cam1']]}", tok, expect=(422,),
+                  json={"runs_on_id": ids[cams["cam2"]]})
+    check("host on a non-virtual asset refused (422)", code == 422)
+    # de-virtualising clears the host link
+    api("PATCH", f"/assets/{ids[cams['cam2']]}", tok, json={"is_virtual": False})
+    _, a2b = api("GET", f"/assets/{ids[cams['cam2']]}", tok)
+    check("de-virtualising clears the host tag", a2b["is_virtual"] is False and a2b["runs_on_id"] is None)
+
+    # a hypervisor MAC only ever SUGGESTS virtual — the flag stays operator-owned
+    psql(f"UPDATE ip_assets SET mac = '00:0c:29:11:22:33' WHERE ip = '{cams['noauth']}'")
+    _, vmhint = api("GET", f"/assets?q={cams['noauth']}", tok)
+    vh = next(a for a in vmhint["items"] if a["ip"] == cams["noauth"])
+    check("hypervisor MAC sets virtual_suggested, never is_virtual",
+          vh["virtual_suggested"] is True and vh["is_virtual"] is False,
+          json.dumps({k: vh.get(k) for k in ("virtual_suggested", "is_virtual")}))
+    psql(f"UPDATE ip_assets SET mac = NULL WHERE ip = '{cams['noauth']}'")
+
+    # filters + export
+    _, geo_set = api("GET", f"/assets?subnet={subnet}&geo=set", tok)
+    check("geo=set filter finds the positioned camera",
+          any(a["ip"] == cams["cam1"] for a in geo_set["items"]))
+    api("PATCH", f"/assets/{ids[cams['cam2']]}", tok,
+        json={"is_virtual": True, "runs_on_id": ids[cams["cam1"]]})
+    _, vm_only = api("GET", f"/assets?subnet={subnet}&virtual=virtual", tok)
+    check("virtual=virtual filter returns only tagged VMs",
+          [a["ip"] for a in vm_only["items"]] == [cams["cam2"]],
+          json.dumps([a["ip"] for a in vm_only["items"]]))
+    _, hosted = api("GET", f"/assets?runs_on={cams['cam1']}", tok)
+    check("runs_on filter lists a host's VMs", [a["ip"] for a in hosted["items"]] == [cams["cam2"]])
+    r = requests.get(BASE + "/assets/export?subnet=" + subnet,
+                     headers={"Authorization": "Bearer " + tok}, timeout=30)
+    check("CSV export carries description/lat/lng/virtual/runs_on_ip",
+          "description" in r.text and "runs_on_ip" in r.text and "Gate 2 dome" in r.text)
+    check("asset.details landed in the ledger",
+          "asset.details" in psql("SELECT action FROM action_audit"))
+    # restore a clean graph for the phases below
+    api("PATCH", f"/assets/{ids[cams['cam2']]}", tok, json={"is_virtual": False})
+    api("PATCH", f"/assets/{ids[cams['cam1']]}", tok,
+        json={"description": "", "lat": None, "lng": None})
 
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})

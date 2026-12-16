@@ -106,6 +106,20 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 - Ping sweep, then `-sV` version detection (+ `-O` OS fingerprinting where raw sockets work).
 - Searchable, sortable (numeric IP order), subnet-grouped inventory; CSV export of the filtered view.
 
+**Asset metadata — site, location, virtual hosts (new):**
+- Every asset carries operator-owned metadata: free-text **description**, **WGS84 position**
+  (manual lat/lng, pair-checked and range-checked in API *and* database) — no map-tile
+  dependency, so it works on isolated brown-field networks.
+- **Virtual devices** are tagged by hand (`This device is virtual`) and pointed at their
+  **host** — the host must be another inventory asset, so the runsOn graph stays complete
+  (self-reference, unknown hosts and hosting cycles are rejected server-side; deleting a
+  host detaches its VMs instead of cascading).
+- Scan data only ever **suggests**: a hypervisor MAC (VMware/Hyper-V/Xen/VirtualBox/QEMU
+  OUIs or a locally-administered MAC) shows a "≈ virtual?" hint, exactly like the Hikvision
+  suggestion — the flag is set by humans only, and re-scans never overwrite any of this.
+- The inventory row shows 📍 (coordinates + note), `VM → <host>` / `hosts N` chips; filters
+  for location/virtual/unhosted; CSV export carries `description, lat, lng, virtual, runs_on_ip`.
+
 **Syslog enrolment (new):**
 - Verification gate: TCP test message + operator token confirmation (receipt on the receiver is
   the only proof — a read-back from the camera is not delivery).
@@ -157,7 +171,9 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
   selected for it, so a Hikvision + Axis estate is handled in a single per-subnet pass.
 
 **Agent-ready foundations:**
-- Every table/column has SQL `COMMENT`s (an ontology compiler's vocabulary);
+- Every table/column has SQL `COMMENT`s (an ontology compiler's vocabulary); the asset
+  metadata columns are commented ontology properties (`ucam:runsOn`, `geo:lat/long`,
+  `rdfs:comment`, `ucam:VirtualDevice`) so a later triples view maps them directly;
 - curated read-only views (`v_assets`, `v_subnets`, `v_camera_syslog_state`,
   `v_camera_ntp_state`, `v_scan_jobs`, `v_syslog_endpoints`, `v_ntp_endpoints`) + a
   `ucam_agent` Postgres role;
@@ -241,7 +257,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`no_credentials`/`not_hikvision`/`not_axis`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
-| PATCH | `/api/assets/{id}` | `{"camera_vendor": "hikvision" | "none" | null}` — manual classification (audited); planned vendors are rejected until their engine ships |
+| PATCH | `/api/assets/{id}` | `{"camera_vendor": "hikvision" | "none" | null}` — manual classification (audited); planned vendors are rejected until their engine ships. Also accepts operator metadata: `{"description"?, "lat"?, "lng"?, "is_virtual"?, "runs_on_id"?}` — coordinate pair/range rules, host must be a known asset, no self-host, no cycles (audited as `asset.details`) |
 | GET/PUT | `/api/syslog/endpoint` | Read / replace receiver (replacing re-locks the gate) |
 | POST | `/api/syslog/endpoint/test` | Send tokened TCP test message |
 | POST | `/api/syslog/endpoint/confirm` | `{"token": "…"}` — unlock with the token seen on the receiver |
