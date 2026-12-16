@@ -85,6 +85,7 @@ def main():
         "DELETE FROM hik_camera_results; DELETE FROM ntp_camera_results;"
         " DELETE FROM hik_apply_jobs; DELETE FROM ntp_jobs;"
         " DELETE FROM syslog_endpoints; DELETE FROM ntp_endpoints;"
+        " DELETE FROM camera_credentials;"
         " DELETE FROM api_tokens WHERE name = 'e2e-readonly';"
     )
 
@@ -473,6 +474,89 @@ def main():
     ips = {a["ip"] for a in page["items"]}
     check("Axis camera appears in the ntp=configured filter", cams["vapix"] in ips, str(ips))
 
+    # --- camera credential vault (per-camera, entered once, reused by every run) ---
+    VAULT_PW = "vault-batch-secret"
+    # operator saves one batch account for the three Hik assets (no inline creds needed after)
+    code, _ = api("PUT", "/vault", tok,
+                  json={"ips": [cams["cam1"], cams["cam2"], cams["noauth"]],
+                        "username": "admin", "password": VAULT_PW})
+    check("vault PUT stores a batch account for 3 cameras", code == 200)
+    _, saved = api("GET", "/vault?subnet=" + subnet, tok)
+    saved_ips = {r["ip"] for r in saved}
+    check("vault GET lists the stored cameras by ip + username",
+          {cams["cam1"], cams["cam2"], cams["noauth"]} <= saved_ips
+          and all(r["username"] == "admin" for r in saved), str(saved_ips))
+    check("vault GET NEVER returns the password (no password/secret field)",
+          all(("password" not in {k.lower() for k in r} and "secret" not in str(r).lower()) for r in saved),
+          json.dumps(saved[:1]))
+    enc = psql(f"SELECT password_encrypted FROM camera_credentials WHERE ip = '{cams['cam1']}'")
+    check("password is encrypted at rest (Fernet ciphertext, no plaintext)",
+          VAULT_PW not in enc and "gAAAAA" in enc, enc.strip()[:40])
+
+    # coverage rollup: 3 of the 5 selected cameras are covered, 2 (the Axis cams) are not
+    _, cov = api("GET", "/vault/coverage?subnet=" + subnet, tok)
+    check("coverage counts covered vs selected cameras",
+          cov["candidates"] == 5 and cov["covered"] == 3 and cov["enabled"] is True, json.dumps(cov))
+
+    # a run with NO inline credentials resolves the vault per camera: the two
+    # Axis cameras (no vault row) surface NoCredentials WITHOUT being probed,
+    # while the Hik auth-fail cam still resolves its saved credentials
+    code, job = api("POST", "/syslog/jobs", tok, json={"subnet": subnet, "mode": "audit"})
+    check("audit accepted when the vault covers at least one camera", code == 200, str(code))
+
+    def wait_job(jid, jobs="/syslog/jobs"):
+        return wait_for(lambda: next((j for j in api("GET", jobs, tok)[1] if j["id"] == jid
+                                      and j["status"] in ("completed", "aborted", "failed")), None), timeout=120)
+    wait_job(job["id"])
+    _, detail = api("GET", f"/syslog/jobs/{job['id']}", tok)
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("vault-backed cameras do NOT report NoCredentials",
+          st.get(cams["cam1"]) != "NoCredentials" and st.get(cams["cam2"]) != "NoCredentials", json.dumps(st))
+    check("uncovered camera surfaces NoCredentials (never probed)",
+          st.get(cams["vapix"]) == "NoCredentials" and st.get(cams["legacy"]) == "NoCredentials", json.dumps(st))
+    check("saved credentials DID reach the auth-fail camera (AuthenticationFailed, not NoCredentials)",
+          st.get(cams["noauth"]) == "AuthenticationFailed", str(st.get(cams["noauth"])))
+    _, page = api("GET", f"/assets?subnet={subnet}&syslog=no_credentials", tok)
+    nc_ips = {a["ip"] for a in page["items"]}
+    check("assets filter by no_credentials finds the uncovered cameras",
+          {cams["vapix"], cams["legacy"]} <= nc_ips, str(nc_ips))
+
+    # a run dialog can promote inline creds into the vault for the missing cameras
+    code, svjob = api("POST", "/syslog/jobs", tok,
+                      json={"subnet": subnet, "mode": "audit", "camera_username": "admin",
+                            "camera_password": VAULT_PW, "save_credentials": True})
+    check("save_credentials job accepted", code == 200)
+    wait_job(svjob["id"])
+    _, cov = api("GET", "/vault/coverage?subnet=" + subnet, tok)
+    check("save_credentials promoted the inline account for the missing cameras",
+          cov["covered"] == cov["candidates"], json.dumps(cov))
+    _, noinline = api("POST", "/syslog/jobs", tok, json={"subnet": subnet, "mode": "audit"})
+    wait_job(noinline["id"])
+    _, detail = api("GET", f"/syslog/jobs/{noinline['id']}", tok)
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("with full vault coverage, no camera reports NoCredentials",
+          "NoCredentials" not in st.values(), json.dumps(st))
+
+    # an API token may READ the vault but never WRITE it
+    _, tv = api("POST", "/tokens", tok, json={"name": "e2e-vault-ro", "scopes": ["read"]})
+    ro_tok = tv["token"]
+    code, _ = api("GET", "/vault?subnet=" + subnet, ro_tok)
+    check("read token can list the vault", code == 200)
+    code, _ = api("PUT", "/vault", ro_tok, expect=(403,),
+                  json={"ips": [cams["cam1"]], "username": "x", "password": "y"})
+    check("token cannot write the vault (interactive login required)", code == 403)
+    _, toks_ro = api("GET", "/tokens", tok)
+    api("DELETE", f"/tokens/{[t for t in toks_ro if t['name'] == 'e2e-vault-ro'][0]['id']}", tok)
+
+    # removing every saved credential makes a no-inline run refuse (422) again
+    for ip in [r["ip"] for r in api("GET", "/vault", tok)[1]]:
+        api("DELETE", f"/vault/{ip}", tok)
+    _, cov = api("GET", "/vault/coverage?subnet=" + subnet, tok)
+    check("vault emptied", cov["covered"] == 0, json.dumps(cov))
+    code, _ = api("POST", "/syslog/jobs", tok, expect=(422,),
+                  json={"subnet": subnet, "mode": "audit"})
+    check("run with no inline and no vault coverage is rejected (422)", code == 422)
+
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})
     agent_tok = t["token"]
@@ -491,7 +575,7 @@ def main():
     rows = psql("SELECT action FROM action_audit ORDER BY id")
     for action in ("syslog.endpoint.set", "syslog.test", "syslog.confirm", "hik.audit", "hik.apply",
                    "ntp.endpoint.set", "ntp.test", "ntp.audit", "ntp.apply",
-                   "token.create", "asset.vendor_set"):
+                   "vault.set", "vault.delete", "token.create", "asset.vendor_set"):
         check(f"audit ledger has {action}", action in rows)
 
     print()

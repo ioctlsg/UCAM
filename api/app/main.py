@@ -5,7 +5,7 @@ from fastapi import Depends, FastAPI
 from . import db
 from .config import settings
 from .deps import require_scope
-from .routers import assets, auth, ntp, scans, syslog, tokens
+from .routers import assets, auth, ntp, scans, syslog, tokens, vault
 from .security import hash_password
 
 
@@ -33,6 +33,7 @@ app.include_router(scans.router, prefix="/api")
 app.include_router(assets.router, prefix="/api")
 app.include_router(syslog.router, prefix="/api")
 app.include_router(ntp.router, prefix="/api")
+app.include_router(vault.router, prefix="/api")
 app.include_router(tokens.router, prefix="/api")
 
 

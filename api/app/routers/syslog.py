@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from ..config import settings
 from ..db import execute, query
 from ..deps import audit, get_principal, require_scope
+from .vault import job_credentials
 
 router = APIRouter(prefix="/syslog", tags=["syslog"])
 
@@ -158,6 +159,7 @@ class JobBody(BaseModel):
     confirm: str | None = None  # must be exactly "APPLY" when mode == apply
     camera_username: str | None = None
     camera_password: str | None = None
+    save_credentials: bool = False  # promote inline creds into the vault (humans only)
 
 
 SUBNET_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}/(\d{1,2})$")
@@ -175,14 +177,13 @@ def create_job(body: JobBody, principal: dict = Depends(require_scope("syslog_ap
         raise HTTPException(status_code=422, detail=f"'{body.subnet}' is not a valid CIDR")
     if net.version != 4 or net.prefixlen > 24 or net.prefixlen < 16:
         raise HTTPException(status_code=422, detail="Subnet must be between /16 and /24")
-    if not body.camera_username:
-        raise HTTPException(status_code=422, detail="camera_username and camera_password are required")
     if body.mode == "apply" and (body.confirm or "") != "APPLY":
         raise HTTPException(status_code=422, detail="Apply requires confirm == 'APPLY'")
+    camera_user, camera_pass = job_credentials(body, str(net), principal)
 
     if body.mode == "deviceinfo":
         # read-only identity pull: no syslog gate (nothing can be written to a device),
-        # but camera credentials are still required and still never stored.
+        # but credentials are still needed — inline or from the vault, never plaintext-stored.
         n_cand = query(
             "SELECT count(*) AS n FROM ip_assets WHERE " + CANDIDATE_WHERE,
             (str(net),),
@@ -195,9 +196,7 @@ def create_job(body: JobBody, principal: dict = Depends(require_scope("syslog_ap
             returning="id",
         )
         audit(principal["actor"], "hik.deviceinfo", str(net), f"{n_cand} camera candidates")
-        _client().send_task(
-            settings.HIK_ENRICH_TASK_NAME, args=[job_id, body.camera_username, body.camera_password]
-        )
+        _client().send_task(settings.HIK_ENRICH_TASK_NAME, args=[job_id, camera_user, camera_pass])
         return query(
             "SELECT id, subnet::text AS subnet, mode, status, total, done, configured, would_change,"
             " failed, auth_failed FROM hik_apply_jobs WHERE id = %s",
@@ -220,11 +219,12 @@ def create_job(body: JobBody, principal: dict = Depends(require_scope("syslog_ap
         str(net),
         f"endpoint {ep['host']}:{ep['port']}, {alive} alive targets",
     )
-    # NOTE: camera credentials travel through the Redis queue in the task args.
-    # Redis is not published to the host network; see README security notes.
+    # Vault-backed runs pass empty strings: the worker resolves one encrypted vault
+    # row per camera and never receives the password through the queue at all.
+    # Inline credentials (agents/tokens) still travel as task args.
     _client().send_task(
         settings.HIK_RUN_TASK_NAME,
-        args=[job_id, body.camera_username or "", body.camera_password or ""],
+        args=[job_id, camera_user, camera_pass],
     )
     return query(
         "SELECT id, subnet::text AS subnet, mode, status, total, done, configured, would_change, failed, auth_failed"

@@ -36,6 +36,8 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-ucam}:${POSTGRES_PASSWORD:-change-me-strong-password}@db:5432/${POSTGRES_DB:-ucam}
       REDIS_URL: redis://redis:6379/0
       SECRET_KEY: ${SECRET_KEY:-change-me-to-a-random-hex-string}
+      # Camera credential vault key (Fernet, base64). Empty = vault disabled.
+      VAULT_KEY: ${VAULT_KEY:-}
       JWT_TTL_HOURS: ${JWT_TTL_HOURS:-12}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-admin-password}
@@ -65,6 +67,8 @@ services:
       VERSION_BATCH_SIZE: ${VERSION_BATCH_SIZE:-25}
       SCAN_OS: ${SCAN_OS:-true}
       OS_MIN_ACCURACY: ${OS_MIN_ACCURACY:-70}
+      # Same vault key as the api: the worker decrypts a camera's row at task pickup
+      VAULT_KEY: ${VAULT_KEY:-}
     depends_on:
       db:
         condition: service_healthy

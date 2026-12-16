@@ -401,8 +401,8 @@ let hikPoll = null;
 
 function syslogBadge(status, server) {
   if (!status) return '<span class="badge na" title="never checked">—</span>';
-  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na", not_axis: "na" }[status] || "na";
-  const label = { not_hikvision: "not Hik", not_axis: "not Axis" }[status] || status.replace(/_/g, " ");
+  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na", not_axis: "na", no_credentials: "run" }[status] || "na";
+  const label = { not_hikvision: "not Hik", not_axis: "not Axis", no_credentials: "no creds" }[status] || status.replace(/_/g, " ");
   return `<span class="badge ${cls}" title="${server || ""}">${label}</span>`;
 }
 
@@ -412,8 +412,8 @@ let ntpPoll = null;
 
 function ntpBadge(status, server) {
   if (!status) return '<span class="badge na" title="time sync never checked">—</span>';
-  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na", not_axis: "na" }[status] || "na";
-  const label = { configured: "synced", not_hikvision: "not Hik", not_axis: "not Axis" }[status] || status.replace(/_/g, " ");
+  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na", not_axis: "na", no_credentials: "run" }[status] || "na";
+  const label = { configured: "synced", not_hikvision: "not Hik", not_axis: "not Axis", no_credentials: "no creds" }[status] || status.replace(/_/g, " ");
   return `<span class="badge ${cls}" title="${server || ""}">${label}</span>`;
 }
 
@@ -503,6 +503,7 @@ function pollNtpUntilSettled(n = 8) {
         ntpPoll = setTimeout(tick, 1500);
       } else if (d.endpoint && d.endpoint.status === "verified") {
         refreshSubnets();
+        refreshNtpSubnets();
       }
     } catch (err) {
       $("#ntp-error").textContent = err.message;
@@ -671,8 +672,58 @@ function pollGateUntilSettled(n = 10) {
 
 async function refreshSyslog() {
   await refreshGate();
+  refreshNtpSubnets();
+  refreshVault();
   refreshHikJobs();
   refreshTokens();
+}
+
+/* ---------- NTP per-subnet table on the Additional configuration tab ---------- */
+async function refreshNtpSubnets() {
+  try {
+    const data = await api("/assets/subnets?limit=200&offset=0&sort=ip&dir=asc");
+    const rows = data.items.filter((s) => s.camera_candidates > 0);
+    const tbody = $("#ntp-subnets-table tbody");
+    tbody.innerHTML = rows
+      .map((s) => {
+        const gate = !s.ntp_status
+          ? '<span class="badge na">no server</span>'
+          : s.ntp_status === "verified"
+            ? '<span class="badge ok">🔓 verified</span>'
+            : `<span class="badge off">🔒 ${s.ntp_status}</span>`;
+        const server = s.ntp_host ? `<span class="mono">${s.ntp_host}:${s.ntp_port || 123}</span>` : '<span class="muted">—</span>';
+        const tzs = [s.ntp_timezone && `Hik ${s.ntp_timezone}`, s.ntp_timezone_iana && `Axis ${s.ntp_timezone_iana}`]
+          .filter(Boolean).join(" · ") || "—";
+        const proof = s.ntp_verified_at
+          ? `SNTP answered ${fmtTime(s.ntp_verified_at)}`
+          : s.ntp_status === "failed" ? "last test failed" : "—";
+        const run = s.ntp_status === "verified"
+          ? `<button class="ghost ntp-run-btn" data-mode="audit">Audit NTP</button>
+             <button class="primary ntp-run-btn" data-mode="apply">Apply NTP ▸</button>`
+          : "";
+        return `<tr>
+          <td class="mono strong">${s.subnet}</td>
+          <td>${s.camera_candidates}</td>
+          <td>${server}</td>
+          <td class="small">${tzs}</td>
+          <td>${gate}</td>
+          <td class="small">${proof}</td>
+          <td class="rowactions"><button class="ghost ntp-cfg-btn">Configure…</button> ${run}</td>
+        </tr>`;
+      })
+      .join("") || '<tr><td colspan="7" class="muted">No subnets with selected cameras yet.</td></tr>';
+    tbody.querySelectorAll("tr").forEach((tr, i) => { if (rows[i]) tr.dataset.subnet = rows[i].subnet; });
+    tbody.querySelectorAll(".ntp-cfg-btn").forEach((btn) =>
+      btn.addEventListener("click", () => openNtpModal(btn.closest("tr").dataset.subnet))
+    );
+    tbody.querySelectorAll(".ntp-run-btn").forEach((btn) =>
+      btn.addEventListener("click", () =>
+        openNtpRunModal(btn.closest("tr").dataset.subnet, btn.dataset.mode)
+      )
+    );
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 async function refreshHikJobs() {
@@ -722,9 +773,16 @@ window.showHik = async (id, kind = "syslog") => {
   const j = await api(`/${kind}/jobs/${id}`);
   $("#hik-detail-title").textContent = `— ${kind === "ntp" ? "NTP " : ""}job #${id} (${j.subnet}, ${j.mode})${j.error ? " · " + j.error : ""}`;
   const authFails = j.results.filter((r) => r.status === "AuthenticationFailed").map((r) => r.ip);
+  const noCreds = j.results.filter((r) => r.status === "NoCredentials").map((r) => r.ip);
   const af = $("#hik-authfail");
-  af.classList.toggle("hidden", authFails.length === 0);
-  if (authFails.length) af.innerHTML = `Authentication failed on: <span class="mono">${authFails.join(", ")}</span> — rerun with the correct account.`;
+  af.classList.toggle("hidden", authFails.length === 0 && noCreds.length === 0);
+  af.innerHTML =
+    (authFails.length
+      ? `Authentication failed on: <span class="mono">${authFails.join(", ")}</span> — the saved (or typed) credentials are wrong for these cameras.<br>`
+      : "") +
+    (noCreds.length
+      ? `No saved credentials for: <span class="mono">${noCreds.join(", ")}</span> — add them on this tab (vault card) and rerun.`
+      : "");
   $("#hik-results-table tbody").innerHTML = j.results
     .map(
       (r) => `<tr>
@@ -777,7 +835,7 @@ $("#sl-confirm").addEventListener("click", async () => {
 });
 
 /* Hikvision run dialog (syslog or NTP audit/apply for a subnet) */
-let hikCtx = null; // { kind: 'syslog'|'ntp', subnet, mode }
+let hikCtx = null; // { kind: 'syslog'|'ntp', subnet, mode, covered, candidates }
 function openHikModal(subnet, mode) {
   hikCtx = { kind: "syslog", subnet, mode };
   const titles = {
@@ -792,12 +850,7 @@ function openHikModal(subnet, mode) {
     deviceinfo: `Read-only: the cameras you selected a vendor for in ${subnet} get their exact model, firmware version, hardware version and serial pulled over that vendor's API (ISAPI or VAPIX). Nothing is written to the cameras, and no syslog verification is needed.`,
   };
   $("#hik-modal-sub").textContent = subs[mode];
-  $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");
-  $("#hik-user").value = "";
-  $("#hik-pass").value = "";
-  $("#hik-apply-confirm").value = "";
-  $("#hik-modal-error").textContent = "";
-  $("#hik-modal").classList.remove("hidden");
+  showModalCommon(subnet, mode);
 }
 
 function openNtpRunModal(subnet, mode) {
@@ -808,22 +861,77 @@ function openNtpRunModal(subnet, mode) {
     apply: `The cameras you classified in ${subnet} get NTP-synced to this subnet's verified server with the enforced timezone (POSIX for Hikvision, IANA for Axis), with read-back verification. Only cameras whose vendor you selected are touched. This WRITES camera settings.`,
   };
   $("#hik-modal-sub").textContent = subs[mode];
+  showModalCommon(subnet, mode);
+}
+
+function showModalCommon(subnet, mode) {
   $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");
+  $("#hik-apply-confirm").value = "";
   $("#hik-user").value = "";
   $("#hik-pass").value = "";
-  $("#hik-apply-confirm").value = "";
   $("#hik-modal-error").textContent = "";
   $("#hik-modal").classList.remove("hidden");
+  // credential section: default to "vault covers it", reveal fields only when needed
+  hikCtx.covered = 0;
+  hikCtx.candidates = 0;
+  $("#hik-cred-fields").classList.add("hidden");
+  $("#hik-cred-save-row").classList.add("hidden");
+  $("#hik-cred-save").checked = true;
+  $("#hik-cred-override").classList.add("hidden");
+  $("#hik-cred-line").textContent = "Checking saved credentials…";
+  api("/vault/coverage?subnet=" + encodeURIComponent(subnet))
+    .then((c) => {
+      hikCtx.covered = c.covered;
+      hikCtx.candidates = c.candidates;
+      if (!c.candidates) {
+        $("#hik-cred-line").textContent = "No selected cameras in this subnet yet.";
+      } else if (c.covered >= c.candidates) {
+        $("#hik-cred-line").textContent = `Vault: all ${c.candidates} selected cameras have saved credentials (${c.username || "one account"}) — nothing to type.`;
+        $("#hik-cred-override").classList.remove("hidden");
+      } else if (c.covered > 0) {
+        $("#hik-cred-line").textContent =
+          `Vault: ${c.covered} of ${c.candidates} selected cameras have saved credentials. ` +
+          `${c.candidates - c.covered} need credentials for this run — they fail as NoCredentials unless you enter them below.`;
+        revealCredFields();
+      } else {
+        $("#hik-cred-line").textContent =
+          `Vault: none of the ${c.candidates} selected cameras have saved credentials. ` +
+          "Enter the batch account once below — it can be saved for every future run.";
+        revealCredFields();
+      }
+    })
+    .catch((err) => {
+      $("#hik-cred-line").textContent = "Credential vault unavailable: " + err.message;
+      revealCredFields();
+    });
 }
+
+function revealCredFields() {
+  $("#hik-cred-fields").classList.remove("hidden");
+  $("#hik-cred-save-row").classList.remove("hidden");
+  $("#hik-cred-override").classList.add("hidden");
+}
+$("#hik-cred-override").addEventListener("click", () => {
+  $("#hik-cred-override").classList.add("hidden");
+  $("#hik-cred-fields").classList.remove("hidden");
+  if (hikCtx && hikCtx.covered < hikCtx.candidates) $("#hik-cred-save-row").classList.remove("hidden");
+});
 $("#hik-modal-cancel").addEventListener("click", () => $("#hik-modal").classList.add("hidden"));
 $("#hik-modal-run").addEventListener("click", async () => {
   $("#hik-modal-error").textContent = "";
-  const body = {
-    subnet: hikCtx.subnet,
-    mode: hikCtx.mode,
-    camera_username: $("#hik-user").value.trim(),
-    camera_password: $("#hik-pass").value,
-  };
+  const body = { subnet: hikCtx.subnet, mode: hikCtx.mode };
+  const user = $("#hik-user").value.trim();
+  const pass = $("#hik-pass").value;
+  const inline = !$("#hik-cred-fields").classList.contains("hidden") && (user || pass);
+  if (inline) {
+    body.camera_username = user;
+    body.camera_password = pass;
+    if ($("#hik-cred-save").checked) body.save_credentials = true;
+  }
+  if (!inline && hikCtx.covered === 0 && hikCtx.candidates > 0) {
+    $("#hik-modal-error").textContent = "No saved credentials for this subnet — enter the camera account (and save it) first.";
+    return;
+  }
   if (hikCtx.mode === "apply") body.confirm = $("#hik-apply-confirm").value.trim();
   try {
     await api(hikCtx.kind === "ntp" ? "/ntp/jobs" : "/syslog/jobs", { method: "POST", body: JSON.stringify(body) });
@@ -833,6 +941,67 @@ $("#hik-modal-run").addEventListener("click", async () => {
     $("#hik-modal-error").textContent = err.message;
   }
 });
+
+/* ---------- camera credential vault ---------- */
+async function refreshVault() {
+  try {
+    const sub = $("#vault-subnet").value.trim();
+    const rows = await api("/vault" + (sub ? "?subnet=" + encodeURIComponent(sub) : ""));
+    $("#vault-table tbody").innerHTML = rows
+      .map(
+        (r) => `<tr>
+        <td class="mono">${r.ip}</td><td>${r.username}</td>
+        <td class="small">${fmtTime(r.created_at)}</td><td class="small">${fmtTime(r.updated_at)}</td>
+        <td><button class="danger vault-del-btn" data-ip="${r.ip}">Remove</button></td>
+      </tr>`
+      )
+      .join("") || '<tr><td colspan="5" class="muted">No saved credentials yet — add a batch account and runs stop asking.</td></tr>';
+    $("#vault-table tbody").querySelectorAll(".vault-del-btn").forEach((btn) =>
+      btn.addEventListener("click", () => vaultDelete(btn.dataset.ip))
+    );
+  } catch (err) {
+    console.error(err);
+  }
+}
+$("#vault-filter").addEventListener("click", refreshVault);
+$("#vault-subnet").addEventListener("keydown", (e) => { if (e.key === "Enter") refreshVault(); });
+$("#vault-add").addEventListener("click", () => {
+  $("#vault-ips").value = "";
+  $("#vault-user").value = "";
+  $("#vault-pass").value = "";
+  $("#vault-error").textContent = "";
+  $("#vault-modal").classList.remove("hidden");
+});
+$("#vault-modal-cancel").addEventListener("click", () => $("#vault-modal").classList.add("hidden"));
+$("#vault-save").addEventListener("click", async () => {
+  $("#vault-error").textContent = "";
+  const ips = $("#vault-ips").value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+  if (!ips.length) { $("#vault-error").textContent = "Enter at least one camera IP."; return; }
+  if (!$("#vault-user").value.trim() || !$("#vault-pass").value) {
+    $("#vault-error").textContent = "Username and password are required."; return;
+  }
+  try {
+    const r = await api("/vault", {
+      method: "PUT",
+      body: JSON.stringify({ ips, username: $("#vault-user").value.trim(), password: $("#vault-pass").value }),
+    });
+    $("#vault-modal").classList.add("hidden");
+    $("#vault-pass").value = "";
+    refreshVault();
+    console.info("vault saved for", r.saved, "cameras");
+  } catch (err) {
+    $("#vault-error").textContent = err.message;
+  }
+});
+window.vaultDelete = async (ip) => {
+  if (!confirm(`Remove saved credentials for ${ip}? Runs covering it will ask again.`)) return;
+  try {
+    await api("/vault/" + ip, { method: "DELETE" });
+    refreshVault();
+  } catch (err) {
+    alert(err.message);
+  }
+};
 
 /* API tokens */
 async function refreshTokens() {

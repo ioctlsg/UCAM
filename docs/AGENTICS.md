@@ -60,4 +60,7 @@ Path A only if measured accuracy lift justifies the operational weight.
 2. Writes go through the public API and its gates — an agent never bypasses the syslog
    verification or the typed `APPLY` (confirmation remains a human act).
 3. Every agent action carries its token name into `action_audit`.
-4. Camera credentials never touch an agent at all: apply runs stay interactive-human-only.
+4. The credential vault is off-limits to agents: tokens may list saved cameras and read
+   coverage, but only an interactive login can store, change or remove credentials — an
+   agent that needs camera access brings its own inline credentials, which are never
+   promoted into the vault on its behalf.

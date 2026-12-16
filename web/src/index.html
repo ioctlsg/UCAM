@@ -12,7 +12,7 @@
     <nav>
       <button data-view="assets" class="tab active">Assets</button>
       <button data-view="scans" class="tab">Scans</button>
-      <button data-view="syslog" class="tab">Syslog</button>
+      <button data-view="syslog" class="tab">Additional configuration</button>
       <!-- Planned: firmware baseline-vs-actual + compliance reporting. Stub until that work starts. -->
       <button data-view="audit" class="tab" disabled title="Audit — planned for a later release">Audit</button>
     </nav>
@@ -55,7 +55,9 @@
         <option value="would_change">Needs change</option>
         <option value="needs_review">Needs review</option>
         <option value="failed">Failed</option>
+        <option value="no_credentials">No saved creds</option>
         <option value="not_hikvision">Not Hikvision</option>
+        <option value="not_axis">Not Axis</option>
       </select>
       <select id="asset-ntp">
         <option value="">NTP: any</option>
@@ -64,7 +66,9 @@
         <option value="would_change">Needs change</option>
         <option value="needs_review">Needs review</option>
         <option value="failed">Failed</option>
+        <option value="no_credentials">No saved creds</option>
         <option value="not_hikvision">Not Hikvision</option>
+        <option value="not_axis">Not Axis</option>
       </select>
       <button id="asset-refresh" class="ghost">Refresh</button>
       <button id="asset-export" class="ghost">Export CSV</button>
@@ -140,8 +144,32 @@
     </section>
   </main>
 
-  <!-- Syslog -->
+  <!-- Additional configuration: syslog receiver, per-subnet NTP, camera credential vault, runs -->
   <main id="view-syslog" class="hidden">
+    <p class="muted">Everything UCAM can push to cameras beyond basic discovery. Each section keeps the
+      same rule: a verified proof unlocks the writes, and Audit/Apply only ever touch the cameras whose
+      vendor you selected on the Assets tab.</p>
+
+    <!-- Camera credential vault (entered once, reused by every audit/apply run) -->
+    <section class="card table-wrap" id="vault-card">
+      <h2 class="card-title">Camera credential vault</h2>
+      <p class="muted">Brown-field subnets mix installation batches, so credentials are stored per camera.
+        Enter an account once — for one camera or a whole IP list — and audit/apply runs use it
+        automatically instead of asking every time. Passwords are stored encrypted and are never
+        displayed again or sent back by the API.</p>
+      <div class="toolbar">
+        <input id="vault-subnet" placeholder="Filter by subnet, e.g. 172.20.5.0/24" style="max-width:280px">
+        <button id="vault-filter" class="ghost">Filter</button>
+        <button id="vault-add" class="primary">Add credentials…</button>
+      </div>
+      <table id="vault-table">
+        <thead><tr>
+          <th>Camera IP</th><th>Username</th><th>Saved</th><th>Updated</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
     <section class="card" id="gate-card">
       <h2>Syslog receiver <span id="gate-badge"></span></h2>
       <div class="toolbar">
@@ -162,8 +190,23 @@
       <p id="sl-error" class="error"></p>
     </section>
 
+    <!-- NTP per subnet: same gate pattern as syslog, proven by a real SNTP answer -->
+    <section class="card table-wrap" id="ntp-card">
+      <h2 class="card-title">NTP per subnet <span class="muted small">— one server + timezone per /24, proven by a real SNTP answer</span></h2>
+      <p class="muted">Each /24 gets its own NTP server and timezone (POSIX for Hikvision, IANA for Axis).
+        Audit/Apply stay locked until UCAM's SNTP query to that server is answered — the reply itself is
+        the evidence, no token game is possible. You can also configure a subnet from its row on the Assets tab.</p>
+      <table id="ntp-subnets-table">
+        <thead><tr>
+          <th>Subnet</th><th>Selected cameras</th><th>NTP server</th><th>Timezone (Hik / Axis)</th>
+          <th>Gate</th><th>Evidence</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
     <section class="card table-wrap">
-      <h2 class="card-title">Audit / apply history</h2>
+      <h2 class="card-title">Configuration runs (syslog + NTP)</h2>
       <table id="hik-jobs-table">
         <thead><tr>
           <th>#</th><th>Subnet</th><th>Mode</th><th>Status</th><th>Progress</th>
@@ -203,12 +246,21 @@
     <div class="modal-card card">
       <h2 id="hik-modal-title">Apply syslog</h2>
       <p class="muted" id="hik-modal-sub"></p>
-      <div class="modal-fields">
+      <p class="small mono" id="hik-cred-line"></p>
+      <div class="modal-fields hidden" id="hik-cred-fields">
         <input id="hik-user" placeholder="Camera username" autocomplete="off">
         <input id="hik-pass" type="password" placeholder="Camera password" autocomplete="new-password">
+      </div>
+      <p class="small hidden" id="hik-cred-save-row">
+        <label><input type="checkbox" id="hik-cred-save" checked>
+          Save these credentials in the vault for the cameras that have none saved</label>
+      </p>
+      <p class="small"><button class="ghost" id="hik-cred-override" type="button">Use different credentials for this run</button></p>
+      <div class="modal-fields">
         <input id="hik-apply-confirm" class="hidden" placeholder="Type APPLY to confirm the write">
       </div>
-      <p class="small">Credentials are used only for this run — never stored in the database. Apply writes each camera's logServer settings and reads them back to verify.</p>
+      <p class="small">Passwords go to the vault encrypted (AES-GCM via Fernet) and are never shown again;
+        Apply writes each camera's settings and reads them back to verify.</p>
       <p id="hik-modal-error" class="error"></p>
       <div class="toolbar" style="justify-content:flex-end;margin:0">
         <button id="hik-modal-cancel" class="ghost">Cancel</button>
@@ -262,6 +314,26 @@
         <button id="ntp-modal-close" class="ghost">Close</button>
         <button id="ntp-save" class="ghost">Save</button>
         <button id="ntp-test" class="primary">Test NTP server</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Vault dialog: one account for one camera or a whole installation batch -->
+  <div id="vault-modal" class="modal hidden">
+    <div class="modal-card card">
+      <h2>Add camera credentials</h2>
+      <p class="muted">Brown-field batches share an account: paste every camera IP of one batch and the
+        same username/password is stored per camera. An existing camera's entry is overwritten, so a
+        re-commissioned camera can be updated from here too.</p>
+      <div class="modal-fields">
+        <textarea id="vault-ips" rows="5" placeholder="Camera IPs, one per line, e.g.&#10;172.20.5.64&#10;172.20.5.65" style="width:100%"></textarea>
+        <input id="vault-user" placeholder="Username" autocomplete="off">
+        <input id="vault-pass" type="password" placeholder="Password" autocomplete="new-password">
+      </div>
+      <p id="vault-error" class="error"></p>
+      <div class="toolbar" style="justify-content:flex-end;margin:0">
+        <button id="vault-modal-cancel" class="ghost">Cancel</button>
+        <button id="vault-save" class="primary">Save to vault</button>
       </div>
     </div>
   </div>

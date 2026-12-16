@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from ..config import settings
 from ..db import execute, query
 from ..deps import audit, get_principal, require_scope
+from .vault import job_credentials
 
 router = APIRouter(prefix="/ntp", tags=["ntp"])
 
@@ -174,6 +175,7 @@ class JobBody(BaseModel):
     confirm: str | None = None  # must be exactly "APPLY" when mode == apply
     camera_username: str | None = None
     camera_password: str | None = None
+    save_credentials: bool = False  # promote inline creds into the vault (humans only)
 
 
 @router.post("/jobs")
@@ -181,10 +183,9 @@ def create_job(body: JobBody, principal: dict = Depends(require_scope("syslog_ap
     if body.mode not in ("audit", "apply"):
         raise HTTPException(status_code=422, detail="mode must be 'audit' or 'apply'")
     net = _check_subnet(body.subnet)
-    if not body.camera_username:
-        raise HTTPException(status_code=422, detail="camera_username and camera_password are required")
     if body.mode == "apply" and (body.confirm or "") != "APPLY":
         raise HTTPException(status_code=422, detail="Apply requires confirm == 'APPLY'")
+    camera_user, camera_pass = job_credentials(body, net, principal)
 
     ep = _require_verified(net)  # the gate: no answered SNTP test, no camera writes
 
@@ -197,10 +198,9 @@ def create_job(body: JobBody, principal: dict = Depends(require_scope("syslog_ap
     )
     audit(principal["actor"], f"ntp.{body.mode}", net,
           f"NTP {ep['host']}:{ep['port']} tz {ep['timezone']}, {n_cand} selected cameras")
-    # Camera credentials travel through the Redis queue in the task args (never stored in DB).
-    _client().send_task(
-        settings.NTP_RUN_TASK_NAME, args=[job_id, body.camera_username, body.camera_password or ""]
-    )
+    # Vault-backed runs pass empty strings: the worker decrypts one vault row per
+    # camera at pickup, so no password travels through the queue for those.
+    _client().send_task(settings.NTP_RUN_TASK_NAME, args=[job_id, camera_user, camera_pass])
     return query(
         "SELECT id, subnet::text AS subnet, mode, status, total, done, configured, would_change,"
         " failed, auth_failed FROM ntp_jobs WHERE id = %s",

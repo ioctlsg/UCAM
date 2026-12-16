@@ -13,6 +13,8 @@ class Settings:
     SCAN_OS: bool = os.environ.get("SCAN_OS", "true").lower() in ("1", "true", "yes")
     # Accuracy gate for osmatch entries nmap reports (it emits low-confidence guesses too)
     OS_MIN_ACCURACY: int = int(os.environ.get("OS_MIN_ACCURACY", "70"))
+    # Fernet key that decrypts the camera credential vault (same secret as the API)
+    VAULT_KEY: str = os.environ.get("VAULT_KEY", "")
 
 
 settings = Settings()

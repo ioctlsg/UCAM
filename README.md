@@ -116,8 +116,21 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
   - unrelated fields (including transport) preserved verbatim;
   - apply = keep **before-XML backup** → PUT → read-back verify; uncertain writes abort the run (`WriteNeedsReview`);
   - authentication failures are collected, never retried with the same account;
-  - camera credentials are entered per run and **never stored** — not in Postgres, not on disk.
+  - camera credentials come from the per-camera **vault** (encrypted at rest) or inline for one run.
 - Apply requires typing `APPLY` in the dialog; the API independently demands `confirm: "APPLY"`.
+
+**Camera credential vault (new):**
+- Brown-field subnets mix installation batches, so credentials are stored **per camera**, never
+  per subnet: one dialog stores an account for a single camera or a pasted IP list (a batch).
+- Enter it once and every later audit/apply/enrich run resolves each camera's own saved
+  account — the run dialog says "all N cameras have saved credentials, nothing to type".
+- Passwords are Fernet-encrypted (`VAULT_KEY`) before they reach Postgres, are never returned
+  by any API, never land in the audit ledger (username only) and never travel through the
+  Redis queue for vault-backed cameras — the worker decrypts per camera at task pickup.
+- A camera without saved credentials is a visible `NoCredentials` outcome (badge + filter),
+  not a silent failure; mixed-batch subnets just work.
+- Vault writes require an interactive login and land in the audit ledger; API tokens can
+  read coverage but can never write or read back the vault.
 
 **NTP time sync (new):**
 - Per-subnet NTP server + enforced timezone — each /24 asks for its own NTP address, so
@@ -165,13 +178,15 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 │  · syslog + NTP gates ─►   · syslog_test — TCP token message        │
 │  · per-subnet endpoints    · hik_run — vendor audit/apply per /24   │
 │  · scoped API tokens       · ntp_test/ntp_run — SNTP, time write    │
+│  · credential vault        · per-camera vault decrypt at pickup     │
 │  · action audit ledger     · chains next /24 after each finish      │
 └──────────────┬──────────────────┬───────────────────────────────────┘
                │                  │ redis (job queue)
 ┌──────────────▼──────────────────▼── Tier 3: Data ───────────────────┐
 │  db (PostgreSQL) — ip_assets (+syslog/NTP state) · asset_ports ·    │
 │  scan_jobs · subnet_tasks · syslog/ntp_endpoints · hik/ntp_jobs ·   │
-│  hik_camera_results · action_audit · api_tokens · users · v_* views │
+│  camera_credentials (encrypted) · hik_camera_results · action_audit │
+│  · api_tokens · users · v_* views                                   │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -180,17 +195,21 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 ```bash
 git clone https://github.com/ioctlsg/UCAM.git
 cd UCAM
-cp .env.example .env        # then edit: DB password, SECRET_KEY, admin credentials
+cp .env.example .env        # then edit: DB password, SECRET_KEY, VAULT_KEY, admin credentials
 docker compose up -d --build
 ```
 
 Open **http://localhost:8080** and sign in with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`.
 
 1. **Scans** tab → scan your network (e.g. `192.168.1.0/24`).
-2. **Syslog** tab → receiver host/port → *Test syslog* → read the token in Kiwi → *Confirm receipt*.
-3. **Assets** tab → per-subnet *Audit* / *Apply* buttons; watch the Syslog badges update.
-4. **Assets** tab → per-subnet *Set NTP…* → server + timezone → *Test NTP server* →
-   *Audit NTP* / *Apply NTP*; watch the NTP badges turn *synced*.
+2. **Additional configuration** tab → syslog receiver host/port → *Test syslog* → read the
+   token in Kiwi → *Confirm receipt*. Save a camera batch account in the **credential vault**
+   card below (per-camera; paste the whole batch's IPs at once) so runs stop asking.
+3. **Assets** tab → per-subnet *Audit* / *Apply* buttons (or the run buttons on the Additional
+   configuration tab); watch the Syslog badges update.
+4. **Additional configuration** tab → *NTP per subnet* table → *Configure…* → server + both
+   timezones → *Test NTP server* → *Audit NTP* / *Apply NTP*; watch the NTP badges turn
+   *synced* (the Assets tab keeps the same per-subnet shortcuts).
 5. The **Audit** tab is greyed out on purpose: baseline-vs-actual compliance reporting is
    planned there, not built yet.
 
@@ -219,25 +238,37 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 |---|---|---|
 | POST | `/api/auth/login` | Get JWT |
 | POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` | Discovery jobs |
-| GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`not_hikvision`/`not_axis`) |
+| GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`no_credentials`/`not_hikvision`/`not_axis`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
 | PATCH | `/api/assets/{id}` | `{"camera_vendor": "hikvision" | "none" | null}` — manual classification (audited); planned vendors are rejected until their engine ships |
 | GET/PUT | `/api/syslog/endpoint` | Read / replace receiver (replacing re-locks the gate) |
 | POST | `/api/syslog/endpoint/test` | Send tokened TCP test message |
 | POST | `/api/syslog/endpoint/confirm` | `{"token": "…"}` — unlock with the token seen on the receiver |
-| POST | `/api/syslog/jobs` | `{"subnet", "mode": "audit|apply|deviceinfo", "confirm": "APPLY", "camera_username", "camera_password"}` — audit/apply return 423 unless verified; `deviceinfo` is the read-only enrichment (model/firmware/serial) and needs no verification |
+| POST | `/api/syslog/jobs` | `{"subnet", "mode": "audit|apply|deviceinfo", "confirm": "APPLY", "camera_username"?, "camera_password"?, "save_credentials"?}` — credentials optional: omitted → each camera's vault row is used (422 if the vault covers none of them); audit/apply return 423 unless verified; `deviceinfo` is the read-only enrichment (model/firmware/serial) and needs no verification |
 | GET | `/api/syslog/jobs[/{id}]` | Run history / per-camera results |
+| GET | `/api/vault?subnet=…` | Saved cameras: ip, username, timestamps — the password is never returned |
+| GET | `/api/vault/coverage?subnet=…` | How many of a subnet's selected cameras the vault can serve |
+| PUT | `/api/vault` | `{"ips": [...], "username", "password"}` — one account for a camera or a whole batch (interactive login only, encrypted at rest, audited) |
+| DELETE | `/api/vault/{ip}` | Forget one camera's saved account (interactive login only) |
 | GET/PUT/DELETE | `/api/ntp/endpoint?subnet=…` | Read / set / remove the subnet's NTP server + enforced timezones (POSIX for Hik, IANA for Axis; any change re-locks its gate) |
 | POST | `/api/ntp/test` | `{"subnet"}` — one SNTP query; the gate opens only on an answered query |
-| POST | `/api/ntp/jobs` | `{"subnet", "mode": "audit|apply", "confirm": "APPLY", "camera_username", "camera_password"}` — 423 unless that subnet's NTP server answered a test |
+| POST | `/api/ntp/jobs` | `{"subnet", "mode": "audit|apply", "confirm": "APPLY", "camera_username"?, "camera_password"?, "save_credentials"?}` — credentials optional (vault per camera); 423 unless that subnet's NTP server answered a test |
 | GET | `/api/ntp/jobs[/{id}]` | NTP run history / per-camera results |
 | POST/GET/DELETE | `/api/tokens[/{id}]` | Mint (shown once) / list / revoke scoped API tokens |
 
 ## Security notes
 
-- **Camera credentials** are entered per run, passed to the worker via the Redis queue, and
-  held in memory only. Redis is internal to the compose network; do not publish it.
+- **Camera credentials** live in the per-camera vault as Fernet ciphertext keyed by `VAULT_KEY`;
+  plaintext exists only in the browser that submits it and in the worker process while it talks
+  to that one camera. No API returns a password, the audit ledger stores usernames only, and
+  vault-backed runs carry no password through the Redis queue (the worker decrypts at pickup).
+  Inline credentials (agents/tokens) still travel as task args — Redis is internal to the
+  compose network; do not publish it. Losing `VAULT_KEY` makes saved rows unrecoverable by
+  design: re-enter the accounts.
+- **Vault writes are human-only** (same policy as endpoint changes and gate confirmations) and
+  audited as `vault.set` / `vault.delete`; API tokens may read the vault list and coverage but
+  cannot add, change or remove entries.
 - **The gate is authoritative in the API**, twice: the endpoint must be `verified` when the job
   is created *and* when the worker picks it up.
 - **API tokens** are shown once, stored as SHA-256, and scope-limited; the syslog gate applies

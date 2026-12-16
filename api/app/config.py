@@ -7,6 +7,9 @@ class Settings:
     )
     REDIS_URL: str = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
     SECRET_KEY: str = os.environ.get("SECRET_KEY", "insecure-dev-key")
+    # Fernet key (base64, 44 chars) that encrypts the camera credential vault.
+    # Without it the vault is disabled: credentials stay run-only, as before.
+    VAULT_KEY: str = os.environ.get("VAULT_KEY", "")
     JWT_TTL_HOURS: int = int(os.environ.get("JWT_TTL_HOURS", "12"))
     ADMIN_USERNAME: str = os.environ.get("ADMIN_USERNAME", "admin")
     ADMIN_PASSWORD: str = os.environ.get("ADMIN_PASSWORD", "admin")

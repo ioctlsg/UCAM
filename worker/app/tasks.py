@@ -7,6 +7,7 @@ than one /24 at a time even for a /16 job (256 chained tasks).
 
 import logging
 
+from . import vault
 from .celery_app import app
 from .config import settings
 from .db import execute, get_conn, query
@@ -221,6 +222,7 @@ STATUS_TO_ASSET = {
     "Failed": "failed",
     "NotHikvision": "not_hikvision",
     "NotAxis": "not_axis",
+    "NoCredentials": "no_credentials",
 }
 
 # Vendors with a shipped engine, and the worker module implementing each one.
@@ -284,8 +286,16 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
     for t in targets:
         ip, vendor = t["ip"], t["camera_vendor"]
         try:
-            res = _engine(vendor).process_address(
-                ip, ep_host, job["ep_port"], camera_user, camera_password, job["mode"])
+            # inline pair wins; empty means the per-camera vault row (decrypted at pickup)
+            creds = vault.resolve(ip, camera_user, camera_password)
+            if creds is None:
+                res = {"ip": ip, "model": None, "previous_server": None, "previous_port": None,
+                       "status": "NoCredentials",
+                       "detail": "no credentials saved for this camera — add the batch account on the "
+                                 "Additional configuration tab (vault) and rerun", "before_xml": None}
+            else:
+                res = _engine(vendor).process_address(
+                    ip, ep_host, job["ep_port"], creds[0], creds[1], job["mode"])
         except _error_classes() as e:
             res = {"ip": ip, "model": None, "previous_server": None, "previous_port": None,
                    "status": e.kind, "detail": str(e), "before_xml": None}
@@ -372,7 +382,13 @@ def hik_enrich(job_id: int, camera_user: str, camera_password: str) -> None:
     for t in targets:
         ip = t["ip"]
         try:
-            res = _engine(t["camera_vendor"]).enrich_address(ip, camera_user, camera_password)
+            creds = vault.resolve(ip, camera_user, camera_password)
+            if creds is None:
+                res = {"ip": ip, "status": "NoCredentials",
+                       "detail": "no credentials saved for this camera — add them on the "
+                                 "Additional configuration tab (vault) and rerun", "fields": {}, "model": None}
+            else:
+                res = _engine(t["camera_vendor"]).enrich_address(ip, creds[0], creds[1])
         except _error_classes() as e:
             res = {"ip": ip, "status": e.kind, "detail": str(e), "fields": {}, "model": None}
         except Exception as e:
@@ -463,6 +479,7 @@ NTP_STATUS_TO_ASSET = {
     "Failed": "failed",
     "NotHikvision": "not_hikvision",
     "NotAxis": "not_axis",
+    "NoCredentials": "no_credentials",
 }
 
 
@@ -512,8 +529,15 @@ def ntp_run(job_id: int, camera_user: str, camera_password: str) -> None:
             if not tz:
                 # never guess a timezone: an unconfigured vendor vocabulary fails visibly
                 raise RuntimeError(f"no {vendor}-style timezone configured for this subnet")
-            res = _engine(vendor).process_address_ntp(
-                ip, job["ep_host"], tz, camera_user, camera_password, job["mode"])
+            creds = vault.resolve(ip, camera_user, camera_password)
+            if creds is None:
+                res = {"ip": ip, "model": None, "previous_ntp_server": None, "previous_timezone": None,
+                       "status": "NoCredentials",
+                       "detail": "no credentials saved for this camera — add the batch account on the "
+                                 "Additional configuration tab (vault) and rerun", "before_xml": None}
+            else:
+                res = _engine(vendor).process_address_ntp(
+                    ip, job["ep_host"], tz, creds[0], creds[1], job["mode"])
         except _error_classes() as e:
             res = {"ip": ip, "model": None, "previous_ntp_server": None, "previous_timezone": None,
                    "status": e.kind, "detail": str(e), "before_xml": None}

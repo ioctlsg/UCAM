@@ -155,6 +155,15 @@ tr.clickable { cursor: pointer; }
 }
 .modal-card { width: 420px; max-width: 92vw; }
 .modal-fields { display: flex; flex-direction: column; gap: 10px; margin: 14px 0; }
+.modal-fields textarea {
+  background: var(--bg, #0b1220);
+  color: inherit;
+  border: 1px solid #2b3a55;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+  resize: vertical;
+}
 
 details.card summary { cursor: pointer; font-weight: 600; }
 details.card[open] summary { margin-bottom: 8px; }
