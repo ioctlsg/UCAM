@@ -86,3 +86,12 @@ services:
 volumes:
   db_data:
   redis_data:
+
+# Pinned so the app network never lands on 172.20.0.0/16 by Docker's default
+# IPAM pick — that is real camera-estate space on our sites, and a bridge
+# owning it would shadow every camera from the scanner and the engines.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 192.168.222.0/24
