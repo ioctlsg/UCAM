@@ -35,8 +35,10 @@ AUTO_HIK_EXPR = """(
 # on assets the operator explicitly selected in the dropdown — see HIK_RESOLVED_EXPR.
 RTSP_EXPR = """EXISTS (SELECT 1 FROM asset_ports r WHERE r.asset_id = a.id AND r.port = 554)"""
 
-# Engines (enrich/audit/apply, later NTP) run ONLY on the operator's explicit choice.
+# Engines (enrich/audit/apply, NTP) run ONLY on the operator's explicit choice.
 HIK_RESOLVED_EXPR = "coalesce(a.camera_vendor, '') = 'hikvision'"
+# Any vendor with a shipped engine (rollups, enrichment counts, job targeting).
+SELECTED_ENGINE_EXPR = "coalesce(a.camera_vendor, '') IN ('hikvision', 'axis')"
 
 SELECT_ASSETS = f"""
 SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
@@ -129,7 +131,7 @@ def list_subnets(
                count(*) AS total,
                count(*) FILTER (WHERE a.alive) AS alive,
                count(*) FILTER (WHERE a.syslog_status = 'configured') AS syslog_configured,
-               count(*) FILTER (WHERE {HIK_RESOLVED_EXPR}) AS camera_candidates,
+               count(*) FILTER (WHERE {SELECTED_ENGINE_EXPR}) AS camera_candidates,
                count(*) FILTER (WHERE a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}) AS hik_suggested,
                count(*) FILTER (WHERE {RTSP_EXPR}) AS rtsp_cameras,
                count(*) FILTER (WHERE a.device_checked_at IS NOT NULL) AS cameras_enriched,
@@ -138,6 +140,7 @@ def list_subnets(
                max(host(ne.host)) AS ntp_host,
                max(ne.port) AS ntp_port,
                max(ne.timezone) AS ntp_timezone,
+               max(ne.timezone_iana) AS ntp_timezone_iana,
                max(ne.verified_at) AS ntp_verified_at,
                min(a.first_seen) AS first_seen,
                max(a.last_seen) AS last_seen
@@ -159,8 +162,8 @@ def list_assets(
     q: str | None = Query(default=None, description="Search IP / hostname / MAC / vendor"),
     alive: bool | None = None,
     subnet: str | None = Query(default=None, description="Restrict to a CIDR, e.g. 10.0.5.0/24"),
-    syslog: str | None = Query(default=None, description="Filter: none|configured|would_change|needs_review|failed|not_hikvision"),
-    ntp: str | None = Query(default=None, description="NTP filter: none|configured|would_change|needs_review|failed|not_hikvision"),
+    syslog: str | None = Query(default=None, description="Filter: none|configured|would_change|needs_review|failed|not_hikvision|not_axis"),
+    ntp: str | None = Query(default=None, description="NTP filter: none|configured|would_change|needs_review|failed|not_hikvision|not_axis"),
     sort: str = Query(default="last_seen"),
     dir: str = Query(default="desc"),
     limit: int = Query(default=50, le=500),

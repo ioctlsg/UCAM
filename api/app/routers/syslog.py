@@ -14,9 +14,10 @@ from ..deps import audit, get_principal, require_scope
 router = APIRouter(prefix="/syslog", tags=["syslog"])
 
 # Mirror of the worker's rule: engines act only on assets the operator explicitly
-# classified as hikvision. (The API needs the count for job.total before pickup.)
+# classified for a vendor that has a shipped engine (hikvision, axis).
+# (The API needs the count for job.total before pickup.)
 CANDIDATE_WHERE = """
-    alive AND ip <<= %s::cidr AND camera_vendor = 'hikvision'
+    alive AND ip <<= %s::cidr AND camera_vendor IN ('hikvision', 'axis')
 """
 
 

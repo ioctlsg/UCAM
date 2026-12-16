@@ -22,12 +22,14 @@ router = APIRouter(prefix="/ntp", tags=["ntp"])
 SUBNET_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}/(\d{1,2})$")
 # Hikvision-style POSIX timezone: NAME[+-]H[:MM[:SS]] e.g. SGT-8:00:00, GMT+0:00:00
 TZ_RE = re.compile(r"^[A-Za-z]{2,5}[+-]\d{1,2}(:\d{1,2}){0,2}$")
+# Axis-style IANA timezone: Region/City (or a bare zone like UTC / GMT+8 style names)
+TZ_IANA_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2}$")
 
 # Engines act only on assets the operator explicitly classified (mirror of worker).
-CANDIDATE_WHERE = "alive AND ip <<= %s::cidr AND camera_vendor = 'hikvision'"
+CANDIDATE_WHERE = "alive AND ip <<= %s::cidr AND camera_vendor IN ('hikvision', 'axis')"
 
-EP_COLS = ("id, subnet::text AS subnet, host(host) AS host, port, timezone, status,"
-           " test_error, test_result, tested_at, verified_at")
+EP_COLS = ("id, subnet::text AS subnet, host(host) AS host, port, timezone, timezone_iana,"
+           " status, test_error, test_result, tested_at, verified_at")
 
 
 def _client() -> Celery:
@@ -87,7 +89,8 @@ class EndpointBody(BaseModel):
     subnet: str
     host: str
     port: int = 123
-    timezone: str = "SGT-8:00:00"
+    timezone: str = "SGT-8:00:00"          # enforced on Hikvision cameras (POSIX)
+    timezone_iana: str | None = None       # enforced on Axis cameras (e.g. Asia/Singapore)
 
 
 @router.get("/endpoint")
@@ -113,17 +116,24 @@ def set_endpoint(body: EndpointBody, principal: dict = Depends(require_scope("sy
     if not TZ_RE.match(tz):
         raise HTTPException(status_code=422,
                             detail="timezone must look like SGT-8:00:00 / GMT+0:00:00 (POSIX style)")
+    tz_iana = (body.timezone_iana or "").strip() or None
+    if tz_iana and not TZ_IANA_RE.match(tz_iana):
+        raise HTTPException(status_code=422,
+                            detail="timezone_iana must be an IANA zone, e.g. Asia/Singapore")
     # (Re)configuring any part of the desired state invalidates a previous readiness proof.
     ep_id = execute(
-        "INSERT INTO ntp_endpoints (subnet, host, port, timezone) VALUES (%s::cidr, %s::inet, %s, %s)"
+        "INSERT INTO ntp_endpoints (subnet, host, port, timezone, timezone_iana)"
+        " VALUES (%s::cidr, %s::inet, %s, %s, %s)"
         " ON CONFLICT (subnet) DO UPDATE SET host = EXCLUDED.host, port = EXCLUDED.port,"
-        " timezone = EXCLUDED.timezone, status = 'unverified', test_error = NULL,"
+        " timezone = EXCLUDED.timezone, timezone_iana = EXCLUDED.timezone_iana,"
+        " status = 'unverified', test_error = NULL,"
         " test_result = NULL, tested_at = NULL, verified_at = NULL, verified_by = NULL,"
         " updated_at = now() RETURNING id",
-        (net, host, body.port, tz),
+        (net, host, body.port, tz, tz_iana),
         returning="id",
     )
-    audit(principal["actor"], "ntp.endpoint.set", net, f"{host}:{body.port} tz {tz}")
+    audit(principal["actor"], "ntp.endpoint.set", net,
+          f"{host}:{body.port} posix-tz {tz}" + (f" iana-tz {tz_iana}" if tz_iana else ""))
     return {"endpoint": _get_endpoint(net), "id": ep_id}
 
 

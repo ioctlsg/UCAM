@@ -223,11 +223,12 @@
       <h2 id="ntp-modal-title">NTP for subnet</h2>
       <p class="muted">UCAM pushes this NTP server and timezone only to the cameras you classified
         in this /24. Before any camera is touched, the worker must receive a real SNTP answer from
-        the server — that answer (stratum, clock offset) unlocks Audit/Apply. No answer, no push.</p>
+        the server — that answer (stratum, clock offset) unlocks Audit/Apply. No answer, no push.
+        Each vendor enforces time in its own vocabulary: POSIX for Hikvision, IANA for Axis.</p>
       <div class="modal-fields">
         <input id="ntp-host" placeholder="NTP server IP for this subnet, e.g. 10.0.5.10">
         <input id="ntp-port" placeholder="Port" value="123" style="max-width:110px">
-        <input id="ntp-tz" placeholder="Timezone (POSIX)" value="SGT-8:00:00" list="ntp-tz-list">
+        <input id="ntp-tz" placeholder="Hikvision timezone (POSIX)" value="SGT-8:00:00" list="ntp-tz-list">
         <datalist id="ntp-tz-list">
           <option value="SGT-8:00:00" label="Singapore (UTC+8)"></option>
           <option value="HKT-8:00:00" label="Hong Kong (UTC+8)"></option>
@@ -239,6 +240,19 @@
           <option value="IST-5:30:00" label="India (UTC+5:30)"></option>
           <option value="GMT+0:00:00" label="GMT/UTC"></option>
           <option value="CET-1:00:00" label="Central Europe (UTC+1)"></option>
+        </datalist>
+        <input id="ntp-tz-iana" placeholder="Axis timezone (IANA, optional)" value="Asia/Singapore" list="ntp-tz-iana-list">
+        <datalist id="ntp-tz-iana-list">
+          <option value="Asia/Singapore" label="Singapore (UTC+8)"></option>
+          <option value="Asia/Hong_Kong" label="Hong Kong (UTC+8)"></option>
+          <option value="Asia/Kuala_Lumpur" label="Kuala Lumpur (UTC+8)"></option>
+          <option value="Asia/Bangkok" label="Bangkok (UTC+7)"></option>
+          <option value="Asia/Jakarta" label="Jakarta (UTC+7)"></option>
+          <option value="Asia/Tokyo" label="Tokyo (UTC+9)"></option>
+          <option value="Australia/Sydney" label="Sydney (UTC+10)"></option>
+          <option value="Asia/Kolkata" label="India (UTC+5:30)"></option>
+          <option value="UTC" label="GMT/UTC"></option>
+          <option value="Europe/Berlin" label="Central Europe (UTC+1)"></option>
         </datalist>
       </div>
       <p class="small" id="ntp-gate-line"></p>

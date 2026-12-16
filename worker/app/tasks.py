@@ -220,14 +220,33 @@ STATUS_TO_ASSET = {
     "Timeout": "failed",
     "Failed": "failed",
     "NotHikvision": "not_hikvision",
+    "NotAxis": "not_axis",
 }
+
+# Vendors with a shipped engine, and the worker module implementing each one.
+# Tasks target ONLY assets the operator explicitly classified (dropdown); this
+# map decides which protocol speaks to which asset within one run.
+ENGINES = {"hikvision": "hik_isapi", "axis": "axis_vapix"}
+NOT_THIS_VENDOR = ("NotHikvision", "NotAxis")
+
+
+def _engine(vendor: str):
+    """Resolve the engine module for an asset's selected vendor."""
+    from . import axis_vapix, hik_isapi
+
+    return {"hikvision": hik_isapi, "axis": axis_vapix}[vendor]
+
+
+def _error_classes():
+    from .axis_vapix import AxisError
+    from .hik_isapi import HikError
+
+    return (HikError, AxisError)
 
 
 @app.task(name="app.tasks.hik_run")
 def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
-    """Audit/apply the Hikvision cameras among the alive assets of one /24."""
-
-    from .hik_isapi import HikError, process_address
+    """Audit/apply the classified cameras of one /24, per selected vendor engine."""
 
     job = query(
         "SELECT j.id, j.endpoint_id, j.subnet::text AS subnet, j.mode, j.status,"
@@ -253,9 +272,9 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
     ep_host = query("SELECT host(host) AS h FROM syslog_endpoints WHERE id = %s", (job["endpoint_id"],), one=True)["h"]
 
     targets = query(
-        "SELECT host(ip) AS ip FROM ip_assets WHERE alive AND ip <<= %s::cidr"
-        " AND camera_vendor = 'hikvision' ORDER BY ip",
-        (job["subnet"],),
+        "SELECT host(ip) AS ip, camera_vendor FROM ip_assets WHERE alive AND ip <<= %s::cidr"
+        " AND camera_vendor = ANY(%s) ORDER BY ip",
+        (job["subnet"], list(ENGINES)),
     )
     endpoint_label = f"{ep_host}:{job['ep_port']}"
     counts = {"configured": 0, "would_change": 0, "failed": 0, "auth_failed": 0}
@@ -263,10 +282,11 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
     aborted = False
 
     for t in targets:
-        ip = t["ip"]
+        ip, vendor = t["ip"], t["camera_vendor"]
         try:
-            res = process_address(ip, ep_host, job["ep_port"], camera_user, camera_password, job["mode"])
-        except HikError as e:
+            res = _engine(vendor).process_address(
+                ip, ep_host, job["ep_port"], camera_user, camera_password, job["mode"])
+        except _error_classes() as e:
             res = {"ip": ip, "model": None, "previous_server": None, "previous_port": None,
                    "status": e.kind, "detail": str(e), "before_xml": None}
             if e.abort:
@@ -283,7 +303,7 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
             counts["would_change"] += 1
         elif res["status"] == "AuthenticationFailed":
             counts["auth_failed"] += 1
-        elif res["status"] != "NotHikvision":
+        elif res["status"] not in NOT_THIS_VENDOR:
             counts["failed"] += 1
 
         try:
@@ -295,7 +315,7 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
                 (job_id, ip, res["model"], res["previous_server"], res["previous_port"],
                  res["status"], res["detail"][:2000], res["before_xml"]),
             )
-            if res["status"] != "NotHikvision":
+            if res["status"] not in NOT_THIS_VENDOR:
                 execute(
                     "UPDATE ip_assets SET syslog_status = %s, syslog_server = %s, syslog_checked_at = now()"
                     " WHERE ip = %s::inet",
@@ -320,24 +340,22 @@ def hik_run(job_id: int, camera_user: str, camera_password: str) -> None:
     log.info("hik %s job %s %s over %d targets", job["mode"], job_id, status, done)
 
 
-# Assets the Hikvision ISAPI engines may touch: ONLY those the operator explicitly
-# classified as hikvision in the dropdown. Scan heuristics merely suggest (UI);
+# Assets any shipped engine may touch: ONLY those the operator explicitly
+# classified in the dropdown. Scan heuristics merely suggest (UI);
 # an engine never runs against an asset that was not chosen for it.
-# (Mirrored in routers/syslog.py; routers/assets.py exposes the same predicate.)
-CANDIDATE_WHERE = """
-    alive AND ip <<= %s::cidr AND camera_vendor = 'hikvision'
+# (Mirrored in routers/syslog.py and routers/ntp.py; routers/assets.py exposes the same predicate.)
+CANDIDATE_WHERE = f"""
+    alive AND ip <<= %s::cidr AND camera_vendor = ANY(%s)
 """
 
 
 @app.task(name="app.tasks.hik_enrich")
 def hik_enrich(job_id: int, camera_user: str, camera_password: str) -> None:
-    """Read-only enrichment: pull model/firmware/serial for camera candidates.
+    """Read-only enrichment: pull model/firmware/serial via the selected vendor's API.
 
     No syslog gate applies — this mode never writes to a device, it only reads
-    its identity. Targets are the assets Nmap already flagged as camera-like.
+    its identity. Targets are the assets the operator classified for an engine.
     """
-
-    from .hik_isapi import HikError, enrich_address
 
     job = query(
         "SELECT id, subnet::text AS subnet, mode, status FROM hik_apply_jobs WHERE id = %s",
@@ -348,13 +366,14 @@ def hik_enrich(job_id: int, camera_user: str, camera_password: str) -> None:
         return
     execute("UPDATE hik_apply_jobs SET status = 'running', started_at = now() WHERE id = %s", (job_id,))
 
-    targets = query(f"SELECT host(ip) AS ip FROM ip_assets WHERE {CANDIDATE_WHERE} ORDER BY ip", (job["subnet"],))
+    targets = query(f"SELECT host(ip) AS ip, camera_vendor FROM ip_assets WHERE {CANDIDATE_WHERE}"
+                    " ORDER BY ip", (job["subnet"], list(ENGINES)))
     done = enriched = auth_failed = failed = 0
     for t in targets:
         ip = t["ip"]
         try:
-            res = enrich_address(ip, camera_user, camera_password)
-        except HikError as e:
+            res = _engine(t["camera_vendor"]).enrich_address(ip, camera_user, camera_password)
+        except _error_classes() as e:
             res = {"ip": ip, "status": e.kind, "detail": str(e), "fields": {}, "model": None}
         except Exception as e:
             res = {"ip": ip, "status": "Failed", "detail": str(e)[:500], "fields": {}, "model": None}
@@ -443,18 +462,21 @@ NTP_STATUS_TO_ASSET = {
     "Timeout": "failed",
     "Failed": "failed",
     "NotHikvision": "not_hikvision",
+    "NotAxis": "not_axis",
 }
 
 
 @app.task(name="app.tasks.ntp_run")
 def ntp_run(job_id: int, camera_user: str, camera_password: str) -> None:
-    """Audit/apply NTP + timezone on the explicitly-classified cameras of one /24."""
+    """Audit/apply NTP + timezone on the explicitly-classified cameras of one /24.
 
-    from .hik_isapi import HikError, process_address_ntp
+    Each vendor gets the timezone in its own vocabulary: the subnet endpoint
+    carries a POSIX string for Hikvision and an IANA name for Axis.
+    """
 
     job = query(
         "SELECT j.id, j.endpoint_id, j.subnet::text AS subnet, j.mode, j.status,"
-        " e.status AS ep_status, host(e.host) AS ep_host, e.timezone"
+        " e.status AS ep_status, host(e.host) AS ep_host, e.timezone, e.timezone_iana"
         " FROM ntp_jobs j JOIN ntp_endpoints e ON e.id = j.endpoint_id WHERE j.id = %s",
         (job_id,),
         one=True,
@@ -474,21 +496,25 @@ def ntp_run(job_id: int, camera_user: str, camera_password: str) -> None:
     execute("UPDATE ntp_jobs SET status = 'running', started_at = now() WHERE id = %s", (job_id,))
 
     targets = query(
-        "SELECT host(ip) AS ip FROM ip_assets WHERE alive AND ip <<= %s::cidr"
-        " AND camera_vendor = 'hikvision' ORDER BY ip",
-        (job["subnet"],),
+        "SELECT host(ip) AS ip, camera_vendor FROM ip_assets WHERE alive AND ip <<= %s::cidr"
+        " AND camera_vendor = ANY(%s) ORDER BY ip",
+        (job["subnet"], list(ENGINES)),
     )
-    ntp_label = f"{job['ep_host']} ({job['timezone']})"
+    tz_by_vendor = {"hikvision": job["timezone"], "axis": job["timezone_iana"]}
     counts = {"configured": 0, "would_change": 0, "failed": 0, "auth_failed": 0}
     done = 0
     aborted = False
 
     for t in targets:
-        ip = t["ip"]
+        ip, vendor = t["ip"], t["camera_vendor"]
+        tz = tz_by_vendor.get(vendor)
         try:
-            res = process_address_ntp(ip, job["ep_host"], job["timezone"],
-                                      camera_user, camera_password, job["mode"])
-        except HikError as e:
+            if not tz:
+                # never guess a timezone: an unconfigured vendor vocabulary fails visibly
+                raise RuntimeError(f"no {vendor}-style timezone configured for this subnet")
+            res = _engine(vendor).process_address_ntp(
+                ip, job["ep_host"], tz, camera_user, camera_password, job["mode"])
+        except _error_classes() as e:
             res = {"ip": ip, "model": None, "previous_ntp_server": None, "previous_timezone": None,
                    "status": e.kind, "detail": str(e), "before_xml": None}
             if e.abort:
@@ -505,7 +531,7 @@ def ntp_run(job_id: int, camera_user: str, camera_password: str) -> None:
             counts["would_change"] += 1
         elif res["status"] == "AuthenticationFailed":
             counts["auth_failed"] += 1
-        elif res["status"] != "NotHikvision":
+        elif res["status"] not in NOT_THIS_VENDOR:
             counts["failed"] += 1
 
         try:
@@ -518,11 +544,11 @@ def ntp_run(job_id: int, camera_user: str, camera_password: str) -> None:
                 (job_id, ip, res["model"], res["previous_ntp_server"], res["previous_timezone"],
                  res["status"], res["detail"][:2000], res["before_xml"]),
             )
-            if res["status"] != "NotHikvision":
+            if res["status"] not in NOT_THIS_VENDOR:
                 execute(
                     "UPDATE ip_assets SET ntp_status = %s, ntp_server = %s, ntp_checked_at = now()"
                     " WHERE ip = %s::inet",
-                    (mapped, ntp_label, ip),
+                    (mapped, f"{job['ep_host']} ({tz})" if tz else job["ep_host"], ip),
                 )
             execute("UPDATE ntp_jobs SET done = %s WHERE id = %s", (done, job_id))
         except Exception:

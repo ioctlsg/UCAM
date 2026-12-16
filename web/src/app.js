@@ -401,8 +401,9 @@ let hikPoll = null;
 
 function syslogBadge(status, server) {
   if (!status) return '<span class="badge na" title="never checked">—</span>';
-  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na" }[status] || "na";
-  return `<span class="badge ${cls}" title="${server || ""}">${status.replace(/_/g, " ")}</span>`;
+  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na", not_axis: "na" }[status] || "na";
+  const label = { not_hikvision: "not Hik", not_axis: "not Axis" }[status] || status.replace(/_/g, " ");
+  return `<span class="badge ${cls}" title="${server || ""}">${label}</span>`;
 }
 
 /* ---------- per-subnet NTP ---------- */
@@ -411,8 +412,8 @@ let ntpPoll = null;
 
 function ntpBadge(status, server) {
   if (!status) return '<span class="badge na" title="time sync never checked">—</span>';
-  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na" }[status] || "na";
-  const label = status === "configured" ? "synced" : status.replace(/_/g, " ");
+  const cls = { configured: "ok", would_change: "run", needs_review: "run", failed: "off", not_hikvision: "na", not_axis: "na" }[status] || "na";
+  const label = { configured: "synced", not_hikvision: "not Hik", not_axis: "not Axis" }[status] || status.replace(/_/g, " ");
   return `<span class="badge ${cls}" title="${server || ""}">${label}</span>`;
 }
 
@@ -422,7 +423,8 @@ function ntpCell(s) {
     return `<button class="ghost ntp-btn">Set NTP…</button>`;
   }
   const ok = s.ntp_status === "verified";
-  const t = `NTP ${s.ntp_host}:${s.ntp_port}, timezone ${s.ntp_timezone} — ${s.ntp_status}` +
+  const tzs = [s.ntp_timezone && `Hik ${s.ntp_timezone}`, s.ntp_timezone_iana && `Axis ${s.ntp_timezone_iana}`].filter(Boolean).join(", ");
+  const t = `NTP ${s.ntp_host}:${s.ntp_port}${tzs ? ", timezone " + tzs : ""} — ${s.ntp_status}` +
     (s.ntp_verified_at ? ` (proven by SNTP answer at ${fmtTime(s.ntp_verified_at)})` : "");
   const badgeHtml = ok
     ? `<span class="badge ok" title="${t}">✓ ${s.ntp_host}</span>`
@@ -442,11 +444,13 @@ async function openNtpModal(subnet) {
       $("#ntp-host").value = ep.host;
       $("#ntp-port").value = ep.port;
       $("#ntp-tz").value = ep.timezone;
+      $("#ntp-tz-iana").value = ep.timezone_iana || "";
       renderNtpGate(ep);
     } else {
       $("#ntp-host").value = "";
       $("#ntp-port").value = "123";
       $("#ntp-tz").value = "SGT-8:00:00";
+      $("#ntp-tz-iana").value = "";
       $("#ntp-gate-line").textContent = "No NTP server configured for this subnet yet. Set the address and test it.";
     }
   } catch (err) {
@@ -459,8 +463,10 @@ function renderNtpGate(ep) {
   const line = $("#ntp-gate-line"), res = $("#ntp-result");
   if (!ep) { line.textContent = ""; res.textContent = ""; return; }
   if (ep.status === "verified") {
+    const tzs = [ep.timezone && `Hik ${ep.timezone}`, ep.timezone_iana && `Axis ${ep.timezone_iana}`]
+      .filter(Boolean).join(", ");
     line.textContent = `🔓 Ready — the server answered UCAM's SNTP query at ${fmtTime(ep.verified_at)}. ` +
-      `Audit/Apply NTP are enabled for ${ep.subnet}. Timezone enforced on apply: ${ep.timezone}.`;
+      `Audit/Apply NTP are enabled for ${ep.subnet}. Timezone enforced on apply: ${tzs || "none set"}.`;
     const r = ep.test_result || {};
     res.textContent = `Evidence: stratum ${r.stratum}, ref ${r.ref_id}, server time ${r.server_time}, ` +
       `clock offset ${r.offset_ms} ms, round trip ${r.round_trip_ms} ms`;
@@ -481,6 +487,7 @@ async function saveNtpEndpoint() {
       host: $("#ntp-host").value.trim(),
       port: parseInt($("#ntp-port").value, 10) || 123,
       timezone: $("#ntp-tz").value.trim(),
+      timezone_iana: $("#ntp-tz-iana").value.trim() || null,
     }),
   });
 }
@@ -567,7 +574,7 @@ function cameraCellAsset(a) {
     : "";
   const title =
     "Which camera API should UCAM use for this asset? Selecting a vendor activates that vendor's " +
-    "engine (syslog configuration/audit, enrichment — and NTP once available). UCAM never calls a " +
+    "engine (syslog configuration/audit, enrichment, NTP time sync). UCAM never calls a " +
     "vendor API for an asset you have not selected. 'Not a camera' silences it.";
   return (
     `<select class="vendor-select small" data-id="${a.id}"${hint} title="${title}">${vendorOptions(a)}</select>` +
@@ -600,8 +607,8 @@ function cameraCell(s) {
   if (done) parts.push(`<span class="badge ok" title="camera identity (model/firmware/serial) pulled via ISAPI">${done} enriched</span>`);
   if (sel > done)
     parts.push(
-      `<span class="badge ok" title="${sel} asset(s) you classified Hikvision — their vendor API is active. Provide camera credentials once and UCAM reads model, firmware version and serial over ISAPI — read-only, nothing is written.">` +
-      `${sel} hikvision selected</span>` +
+      `<span class="badge ok" title="${sel} asset(s) you selected a camera vendor for — that vendor's API is active. Provide camera credentials once and UCAM reads model, firmware version and serial over it — read-only, nothing is written.">` +
+      `${sel} cameras selected</span>` +
       `<button class="ghost hik-btn" data-mode="deviceinfo">Enrich ⌕</button>`
     );
   if (sugg)
@@ -780,9 +787,9 @@ function openHikModal(subnet, mode) {
   };
   $("#hik-modal-title").textContent = titles[mode];
   const subs = {
-    apply: `Every alive address in ${subnet} is probed; recognized Hikvision cameras are pointed at the verified syslog receiver with read-back verification. This WRITES camera settings.`,
-    audit: `Read-only: ${subnet}'s alive addresses are probed, nothing is written to the cameras.`,
-    deviceinfo: `Read-only: camera candidates in ${subnet} (found by Nmap: Hikvision vendor, ISAPI banner or RTSP+web ports) get their exact model, firmware version, hardware version and serial pulled over ISAPI. Nothing is written to the cameras, and no syslog verification is needed.`,
+    apply: `The cameras you selected a vendor for in ${subnet} are pointed at the verified syslog receiver via that vendor's API (Hikvision ISAPI or Axis VAPIX), with read-back verification. This WRITES camera settings.`,
+    audit: `Read-only: ${subnet}'s selected cameras are read over their vendor API and compared against the verified syslog receiver. Nothing is written.`,
+    deviceinfo: `Read-only: the cameras you selected a vendor for in ${subnet} get their exact model, firmware version, hardware version and serial pulled over that vendor's API (ISAPI or VAPIX). Nothing is written to the cameras, and no syslog verification is needed.`,
   };
   $("#hik-modal-sub").textContent = subs[mode];
   $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");
@@ -797,8 +804,8 @@ function openNtpRunModal(subnet, mode) {
   hikCtx = { kind: "ntp", subnet, mode };
   $("#hik-modal-title").textContent = (mode === "apply" ? "Apply NTP to " : "Audit NTP on ") + subnet;
   const subs = {
-    audit: `Read-only: the cameras you classified in ${subnet} are read over ISAPI and compared against this subnet's verified NTP server and timezone. Nothing is written.`,
-    apply: `The cameras you classified in ${subnet} get timeMode=NTP, this subnet's verified NTP server and the enforced timezone, with read-back verification. Only cameras whose vendor you selected are touched. This WRITES camera settings.`,
+    audit: `Read-only: the cameras you classified in ${subnet} are read over their vendor API and compared against this subnet's verified NTP server and timezone. Nothing is written.`,
+    apply: `The cameras you classified in ${subnet} get NTP-synced to this subnet's verified server with the enforced timezone (POSIX for Hikvision, IANA for Axis), with read-back verification. Only cameras whose vendor you selected are touched. This WRITES camera settings.`,
   };
   $("#hik-modal-sub").textContent = subs[mode];
   $("#hik-apply-confirm").classList.toggle("hidden", mode !== "apply");

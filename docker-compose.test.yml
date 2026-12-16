@@ -1,4 +1,4 @@
-# Test-only overlay: mock Hikvision cameras + mock syslog receiver.
+# Test-only overlay: mock Hikvision/Axis cameras + mock syslog receiver + mock NTP.
 # Usage: docker compose -f docker-compose.yml -f docker-compose.test.yml up -d
 # The mocks reuse the api image (FastAPI/uvicorn already in it) with ./tests mounted.
 
@@ -42,6 +42,32 @@ services:
       - ./tests:/tests:ro
     environment:
       MOCK_REJECT_AUTH: "1"
+
+  # A real Axis VAPIX device (digest auth, remotesyslog.cgi, REST time/NTP APIs)
+  # for the axis_vapix engine. Distinct from mock-cam3-axis, which is a Hikvision
+  # ISAPI device that merely has a non-Hik model string (tests the NotHikvision path).
+  mock-cam5-axis-vapix:
+    build: ./api
+
+    command: ["uvicorn", "mock_axis:app", "--host", "0.0.0.0", "--port", "80"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_MODEL: M3106-L
+
+  # An Axis device whose REST config APIs are absent (pre-AXIS OS 11.8 firmware):
+  # the NTP engine must fail cleanly rather than guess.
+  mock-cam6-axis-legacy:
+    build: ./api
+
+    command: ["uvicorn", "mock_axis:app", "--host", "0.0.0.0", "--port", "80"]
+    working_dir: /tests
+    volumes:
+      - ./tests:/tests:ro
+    environment:
+      MOCK_MODEL: P3367-LE
+      MOCK_LEGACY: "1"
 
   mock-syslog:
     build: ./api

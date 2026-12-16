@@ -27,7 +27,7 @@ COMMENT ON COLUMN ntp_endpoints.test_result IS 'Evidence from the last successfu
 
 ALTER TABLE ip_assets
     ADD COLUMN IF NOT EXISTS ntp_status TEXT
-        CHECK (ntp_status IN ('configured','would_change','needs_review','failed','not_hikvision')),
+        CHECK (ntp_status IN ('configured','would_change','needs_review','failed','not_hikvision','not_axis')),
     ADD COLUMN IF NOT EXISTS ntp_server TEXT,
     ADD COLUMN IF NOT EXISTS ntp_checked_at TIMESTAMPTZ;
 COMMENT ON COLUMN ip_assets.ntp_status IS 'Time-sync state after the last NTP audit/apply run: configured|would_change|needs_review|failed|not_hikvision; NULL = never checked.';

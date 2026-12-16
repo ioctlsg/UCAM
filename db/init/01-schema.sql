@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS ip_assets (
     first_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen        TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_job_id      BIGINT,
-    syslog_status    TEXT CHECK (syslog_status IN ('configured','would_change','needs_review','failed','not_hikvision')),
+    syslog_status    TEXT CHECK (syslog_status IN ('configured','would_change','needs_review','failed','not_hikvision','not_axis')),
     syslog_server    TEXT,
     syslog_checked_at TIMESTAMPTZ,
     -- Optional credentialed ISAPI enrichment (read-only deviceInfo pull)
@@ -69,13 +69,13 @@ CREATE TABLE IF NOT EXISTS ip_assets (
     hardware_version TEXT,
     device_type      TEXT,
     device_checked_at TIMESTAMPTZ,
-    camera_vendor    TEXT CHECK (camera_vendor IN ('hikvision','bosch','panasonic','none'))
+    camera_vendor    TEXT CHECK (camera_vendor IN ('hikvision','axis','bosch','panasonic','none'))
 );
 CREATE INDEX IF NOT EXISTS ip_assets_last_seen_idx ON ip_assets (last_seen DESC);
 COMMENT ON TABLE ip_assets IS 'One row per IPv4 address ever observed: the authoritative network inventory.';
 COMMENT ON COLUMN ip_assets.alive IS 'Seen during the most recent reliable sweep of its /24.';
 COMMENT ON COLUMN ip_assets.os_guess IS 'Nmap -O TCP/IP fingerprint, accuracy-gated; not a proven OS.';
-COMMENT ON COLUMN ip_assets.syslog_status IS 'Hikvision syslog state after the last audit/apply job: configured|would_change|needs_review|failed|not_hikvision; NULL = never checked.';
+COMMENT ON COLUMN ip_assets.syslog_status IS 'Syslog state after the last audit/apply job by the selected vendor engine: configured|would_change|needs_review|failed|not_hikvision|not_axis; NULL = never checked.';
 COMMENT ON COLUMN ip_assets.syslog_server IS 'Syslog receiver the camera was last confirmed (or attempted) to send to, as host:port.';
 COMMENT ON COLUMN ip_assets.device_model IS 'Exact camera model from credentialed ISAPI deviceInfo (e.g. DS-2CD2132F-IS); NULL = never enriched.';
 COMMENT ON COLUMN ip_assets.firmware_version IS 'Firmware version from ISAPI deviceInfo, e.g. V5.7.10 build 250417; firmware currency audits start here.';
@@ -86,8 +86,9 @@ COMMENT ON COLUMN ip_assets.camera_vendor IS 'Manual camera-vendor classificatio
 -- Controlled vocabulary for the per-asset vendor classification dropdown.
 -- The UI renders its options from this table, so onboarding a new vendor is
 -- one row plus an engine module in the worker, not a code change everywhere.
--- An engine module owns every credentialed operation for its vendor:
--- syslog configuration/audit today, NTP configuration planned next.
+-- An engine module owns every credentialed operation for its vendor: syslog
+-- configuration/audit and NTP time sync. Hikvision speaks ISAPI (XML); Axis
+-- speaks VAPIX (JSON CGIs + REST). Same trust model regardless of protocol.
 CREATE TABLE IF NOT EXISTS camera_vendor_registry (
     code              TEXT PRIMARY KEY,
     display_name      TEXT NOT NULL,

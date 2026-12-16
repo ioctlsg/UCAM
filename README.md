@@ -64,8 +64,8 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
                 *suggested* — the row shows "Additional camera configuration" until you act. You
                 choose the camera's vendor, and that choice is what activates the vendor's
                 API for this asset — syslog, NTP time sync, enrichment, all live today for
-                Hikvision. UCAM never calls a vendor API for an asset you have not explicitly
-                selected.
+                Hikvision (ISAPI) and Axis (VAPIX). UCAM never calls a vendor API for an asset
+                you have not explicitly selected.
                 The registry-driven list grows as engines ship (Bosch, Panasonic planned);
                 a manual choice persists across re-scans; "Not a camera" silences the asset.
  3. ENRICH      Optional, needs no syslog verification (it only reads): give the camera
@@ -86,10 +86,12 @@ logging, and has RTSP open") → vendor tool or the camera's web UI for the devi
                 answer (RFC 4330) from that server — the reply's stratum / reference / clock
                 offset is the readiness proof, shown to you before anything is written. Only
                 then do “Audit NTP” / “Apply NTP” unlock for that subnet, writing
-                timeMode=NTP + server + timezone with read-back verification.
+                NTP server + timezone with read-back verification. Timezones speak each
+                vendor's vocabulary: the subnet carries a POSIX string for Hikvision
+                (SGT-8:00:00) and an IANA zone for Axis (Asia/Singapore).
  7. TRACK       Every asset carries its syslog and time-sync badges (configured / needs
-                change / failed / not a Hik camera) plus enriched camera identity in the
-                inventory, subnet rollups, filters, and CSV export.
+                change / failed / not recognized by the selected vendor) plus enriched
+                camera identity in the inventory, subnet rollups, filters, and CSV export.
 ```
 
 Both gates are enforced **server-side** (HTTP 423), not just in the UI. The syslog gate
@@ -107,7 +109,8 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 **Syslog enrolment (new):**
 - Verification gate: TCP test message + operator token confirmation (receipt on the receiver is
   the only proof — a read-back from the camera is not delivery).
-- A Python port of the original PowerShell tool's safety rules, running in the Celery worker:
+- The Hikvision ISAPI engine's safety rules, running in the Celery worker (the Axis VAPIX
+  engine below mirrors every one of these):
   - only `DS-2*` / `iDS-2*` / `DS-QACAM` models are touched (`deviceInfo` gate);
   - `logServer` capabilities validated before any write (IP mode, port min/max, values);
   - unrelated fields (including transport) preserved verbatim;
@@ -125,6 +128,20 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 - Apply writes only `timeMode=NTP`, `primaryNTPServer`, `timeZone` and `enabledDST=false`
   into `/ISAPI/System/time` (everything else preserved), then reads back to verify.
 - Same explicit-selection rule as syslog: only cameras whose vendor you selected are touched.
+
+**Multi-vendor engines — Axis VAPIX (new):**
+- Selecting **Axis** in the dropdown activates a VAPIX engine that speaks Axis protocols
+  with the same trust model: Digest auth (Basic on HTTPS), identify-first, read-back verify.
+- Syslog via `/axis-cgi/remotesyslog.cgi` (`status` → `setup` → `enable` → `status`), honouring
+  the Axis quirk that editing server parameters auto-disables the feature; up to two servers,
+  existing slots preserved.
+- NTP + timezone via the AXIS OS 11.8+ REST config APIs (`network-time-sync.v2`, `time.v2`),
+  enforcing an **IANA** timezone (DST comes from the device's tz database). Pre-11.8 firmware
+  that lacks those APIs is reported `Failed`, never guessed at.
+- A device that does not speak VAPIX, or reports a non-Axis brand, is declined as `NotAxis`
+  and never written to — the mirror of the ISAPI engine's `NotHikvision` guard.
+- One audit/apply run mixes vendors: each asset is driven through the API of the vendor **you**
+  selected for it, so a Hikvision + Axis estate is handled in a single per-subnet pass.
 
 **Agent-ready foundations:**
 - Every table/column has SQL `COMMENT`s (an ontology compiler's vocabulary);
@@ -146,7 +163,7 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 │  api (FastAPI)             worker (Celery, concurrency 1)           │
 │  · auth scans assets       · scan_subnet — one /24 per task         │
 │  · syslog + NTP gates ─►   · syslog_test — TCP token message        │
-│  · per-subnet endpoints    · hik_run — ISAPI audit/apply per /24    │
+│  · per-subnet endpoints    · hik_run — vendor audit/apply per /24   │
 │  · scoped API tokens       · ntp_test/ntp_run — SNTP, time write    │
 │  · action audit ledger     · chains next /24 after each finish      │
 └──────────────┬──────────────────┬───────────────────────────────────┘
@@ -185,10 +202,11 @@ python tests/e2e_syslog.py   # needs requests + a reachable docker CLI
 docker compose -f docker-compose.yml -f docker-compose.test.yml down
 ```
 
-The overlay adds four mock ISAPI devices (two Hikvision models, one Axis model, one that
-rejects authentication), a TCP syslog receiver that records every line, an answering mock
-NTP server (stratum 2) and a black-hole one (dropped UDP — the readiness test must fail
-against it). The E2E suite
+The overlay adds four mock ISAPI devices (two Hikvision models, one non-Hik model, one that
+rejects authentication), two mock **Axis VAPIX** devices (digest auth + remotesyslog.cgi +
+REST time/NTP; one simulates pre-11.8 firmware with no REST APIs), a TCP syslog receiver
+that records every line, an answering mock NTP server (stratum 2) and a black-hole one
+(dropped UDP — the readiness test must fail against it). The E2E suite
 walks the full lifecycle and asserts the gate cannot be bypassed (locked → 423, wrong token
 → re-test, apply → read-back, badges, scopes, audit ledger).
 
@@ -201,7 +219,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 |---|---|---|
 | POST | `/api/auth/login` | Get JWT |
 | POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` | Discovery jobs |
-| GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`not_hikvision`) |
+| GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`not_hikvision`/`not_axis`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
 | PATCH | `/api/assets/{id}` | `{"camera_vendor": "hikvision" | "none" | null}` — manual classification (audited); planned vendors are rejected until their engine ships |
@@ -210,7 +228,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | POST | `/api/syslog/endpoint/confirm` | `{"token": "…"}` — unlock with the token seen on the receiver |
 | POST | `/api/syslog/jobs` | `{"subnet", "mode": "audit|apply|deviceinfo", "confirm": "APPLY", "camera_username", "camera_password"}` — audit/apply return 423 unless verified; `deviceinfo` is the read-only enrichment (model/firmware/serial) and needs no verification |
 | GET | `/api/syslog/jobs[/{id}]` | Run history / per-camera results |
-| GET/PUT/DELETE | `/api/ntp/endpoint?subnet=…` | Read / set / remove the subnet's NTP server + enforced timezone (any change re-locks its gate) |
+| GET/PUT/DELETE | `/api/ntp/endpoint?subnet=…` | Read / set / remove the subnet's NTP server + enforced timezones (POSIX for Hik, IANA for Axis; any change re-locks its gate) |
 | POST | `/api/ntp/test` | `{"subnet"}` — one SNTP query; the gate opens only on an answered query |
 | POST | `/api/ntp/jobs` | `{"subnet", "mode": "audit|apply", "confirm": "APPLY", "camera_username", "camera_password"}` — 423 unless that subnet's NTP server answered a test |
 | GET | `/api/ntp/jobs[/{id}]` | NTP run history / per-camera results |
@@ -238,12 +256,16 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 - **Docker Desktop for Windows:** raw sockets are limited; discovery falls back to TCP connect
   (and `-O` is skipped). Deploy on a Linux host for real /16 discovery.
 - **Engines follow your explicit choice, never a guess:** an asset with no vendor selected
-  is only ever *suggested* in the UI — no ISAPI request is ever sent to it. Writes stay
-  Hikvision-only for now (deliberate); Axis and others are classified, not touched.
-  Bosch and Panasonic are registered as **planned** vendors: they appear in the classification
-  dropdown (disabled) and in the schema vocabulary, awaiting their own engines (their cameras
-  don't speak Hikvision ISAPI) — that's the next investigation phase. Each vendor engine owns
+  is only ever *suggested* in the UI — no vendor request is ever sent to it. Live engines:
+  **Hikvision** (ISAPI) and **Axis** (VAPIX); each is chosen per asset, and an engine only ever
+  touches assets explicitly classified for it. Bosch and Panasonic are registered as **planned**
+  vendors: they appear in the classification dropdown (disabled) and in the schema vocabulary,
+  awaiting their own engines — that's the next investigation phase. Each vendor engine owns
   every credentialed operation for its cameras: syslog and NTP time sync are live.
+- **Axis NTP needs AXIS OS 11.8+** (the REST `network-time-sync`/`time` config APIs). Older Axis
+  firmware is still enriched and syslog-configurable, but its NTP audit reports `Failed` rather
+  than the engine guessing at parameters it can't verify. VAPIX Digest auth is supported; on
+  HTTPS the device may prefer Basic — both handlers are wired.
 - Syslog *transport* is not switched (validated camera schemas have no such field — same
   finding as the original PowerShell tool); cameras set to UDP keep their transport selector.
 - The NTP readiness test needs **outbound UDP/123 (or the configured port)** from the worker

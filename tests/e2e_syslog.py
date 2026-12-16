@@ -76,7 +76,8 @@ def wait_for(fn, timeout=60, every=2):
 
 def main():
     # reset mock devices/receiver so every run starts from factory state
-    sh(COMPOSE + ["restart", "mock-cam1", "mock-cam2", "mock-cam3-axis", "mock-cam4-authfail", "mock-syslog"])
+    sh(COMPOSE + ["restart", "mock-cam1", "mock-cam2", "mock-cam3-axis", "mock-cam4-authfail",
+                 "mock-cam5-axis-vapix", "mock-cam6-axis-legacy", "mock-syslog"])
     time.sleep(5)
 
     # reset app-side gate/job state (action_audit is append-only and kept)
@@ -335,8 +336,8 @@ def main():
     # --- vendor dropdown: registry, planned vendors, de-classification ---
     _, vend = api("GET", "/assets/vendors", tok)
     vmap = {v["code"]: v for v in vend}
-    check("registry has hikvision live and bosch/panasonic planned",
-          vmap["hikvision"]["engine"] == "hik_isapi"
+    check("registry has hikvision + axis live, bosch/panasonic planned",
+          vmap["hikvision"]["engine"] == "hik_isapi" and vmap["axis"]["engine"] == "axis_vapix"
           and vmap["bosch"]["engine"] is None and vmap["panasonic"]["engine"] is None)
 
     code, _ = api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, expect=(422,),
@@ -369,6 +370,108 @@ def main():
     api("PATCH", f"/assets/{by_ip[cams['cam1']]['id']}", tok, json={"camera_vendor": "hikvision"})
     by_ip = assets()
     check("re-selection reactivates the vendor engine", by_ip[cams["cam1"]]["hik_candidate"] is True)
+
+    # --- Axis VAPIX engine: same gates and job machinery, Axis protocols ---
+    cams["vapix"] = container_ip("ucam-mock-cam5-axis-vapix-1")
+    cams["legacy"] = container_ip("ucam-mock-cam6-axis-legacy-1")
+    print("axis ips:", cams["vapix"], cams["legacy"])
+    assert cams["vapix"] and cams["legacy"], "mock Axis VAPIX containers missing"
+    psql(
+        "INSERT INTO ip_assets (ip, alive, vendor) VALUES "
+        f"('{cams['vapix']}', TRUE, 'AXIS Communications'),"
+        f"('{cams['legacy']}', TRUE, 'AXIS Communications')"
+        " ON CONFLICT (ip) DO UPDATE SET alive = TRUE, vendor = EXCLUDED.vendor,"
+        " camera_vendor = NULL, device_model = NULL, firmware_version = NULL,"
+        " serial_number = NULL, device_checked_at = NULL, syslog_status = NULL,"
+        " syslog_server = NULL, ntp_status = NULL, ntp_server = NULL;"
+        + "".join(
+            f"INSERT INTO asset_ports (asset_id, port, protocol, state) "
+            f"SELECT id, {p}, 'tcp', 'open' FROM ip_assets WHERE ip = '{ip}'"
+            " ON CONFLICT (asset_id, port, protocol) DO NOTHING;"
+            for ip in (cams["vapix"], cams["legacy"]) for p in (554, 80)
+        )
+    )
+    by_ip = assets()
+    api("PATCH", f"/assets/{by_ip[cams['vapix']]['id']}", tok, json={"camera_vendor": "axis"})
+    api("PATCH", f"/assets/{by_ip[cams['legacy']]['id']}", tok, json={"camera_vendor": "axis"})
+    by_ip = assets()
+    check("axis selection unlocks the VAPIX engine",
+          by_ip[cams["vapix"]]["camera_vendor"] == "axis")
+
+    # enrichment over VAPIX digest auth, mixed with the Hik assets in ONE run
+    job, detail = run_job("deviceinfo")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("one enrich job spans both vendor engines", job["total"] == 5, str(job["total"]))
+    check("Axis camera enriched over VAPIX", st.get(cams["vapix"]) == "Enriched", json.dumps(st))
+    a = assets()[cams["vapix"]]
+    check("VAPIX identity stored in inventory",
+          a["device_model"] == "M3106-L" and a["firmware_version"] == "10.16.3"
+          and a["serial_number"] == "AXIS-MOCK-0042",
+          json.dumps({k: a[k] for k in ("device_model", "firmware_version", "serial_number")}))
+
+    # syslog through remotesyslog.cgi (gate already unlocked; hik results unchanged)
+    job, detail = run_job("audit")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("Axis syslog audit: WouldChange", st.get(cams["vapix"]) == "WouldChange", json.dumps(st))
+    job, detail = run_job("apply", confirm="APPLY")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("Axis syslog apply: ConfiguredVerified (setup->enable->read-back)",
+          st.get(cams["vapix"]) == "ConfiguredVerified" and st.get(cams["legacy"]) == "ConfiguredVerified",
+          json.dumps(st))
+    s5 = mock_state("ucam-mock-cam5-axis-vapix-1")["syslog"]
+    check("Axis camera really points at the receiver (TCP)",
+          s5["enabled"] is True and any(
+              srv["address"] == syslog_ip and srv["port"] == 1468 and srv["protocol"] == "TCP"
+              for srv in s5["servers"]), json.dumps(s5))
+    job, detail = run_job("audit")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("Axis syslog re-audit: AlreadyConfigured", st.get(cams["vapix"]) == "AlreadyConfigured")
+
+    # NTP: the IANA timezone is part of the enforced state (Axis vocabulary)
+    api("PUT", "/ntp/endpoint", tok,
+        json={"subnet": subnet, "host": ntp_ip, "port": ntp_port,
+              "timezone": "SGT-8:00:00", "timezone_iana": "Asia/Singapore"})
+    e = ntp_ep()
+    check("IANA timezone stored on the subnet endpoint", e["timezone_iana"] == "Asia/Singapore",
+          json.dumps({k: e[k] for k in ("timezone", "timezone_iana")}))
+    api("POST", "/ntp/test", tok, json={"subnet": subnet})
+    wait_for(lambda: ntp_ep()["status"] == "verified" or None)
+    job, detail = run_job("audit", jobs="/ntp/jobs")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    det = {r["ip"]: r["detail"] for r in detail["results"]}
+    check("Axis NTP audit: WouldChange (DHCP/manual time today)",
+          st.get(cams["vapix"]) == "WouldChange", json.dumps(st))
+    check("legacy Axis firmware fails cleanly, no guessing",
+          st.get(cams["legacy"]) == "Failed" and "11.8" in det.get(cams["legacy"], ""),
+          json.dumps({k: det[k] for k in (cams["legacy"],)}))
+    job, detail = run_job("apply", jobs="/ntp/jobs", confirm="APPLY")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("Axis NTP apply: ConfiguredVerified", st.get(cams["vapix"]) == "ConfiguredVerified",
+          json.dumps(st))
+    s5 = mock_state("ucam-mock-cam5-axis-vapix-1")
+    check("Axis camera really syncs to the subnet server with the IANA timezone",
+          s5["ntp"]["enabled"] is True and s5["ntp"]["staticServers"] == [ntp_ip]
+          and s5["ntp"]["serversSource"] == "Manual"
+          and s5["timezone"]["activeTimeZone"] == "Asia/Singapore",
+          json.dumps({"ntp": s5["ntp"], "tz": s5["timezone"]["activeTimeZone"]}))
+    job, detail = run_job("audit", jobs="/ntp/jobs")
+    st = {r["ip"]: r["status"] for r in detail["results"]}
+    check("Axis NTP re-audit: AlreadyConfigured", st.get(cams["vapix"]) == "AlreadyConfigured")
+
+    # IANA timezone is enforced state: changing it re-locks and re-applies
+    api("PUT", "/ntp/endpoint", tok,
+        json={"subnet": subnet, "host": ntp_ip, "port": ntp_port,
+              "timezone": "SGT-8:00:00", "timezone_iana": "Asia/Tokyo"})
+    check("changing the IANA timezone re-locks the gate", ntp_ep()["status"] == "unverified")
+    api("POST", "/ntp/test", tok, json={"subnet": subnet})
+    wait_for(lambda: ntp_ep()["status"] == "verified" or None)
+    job, detail = run_job("apply", jobs="/ntp/jobs", confirm="APPLY")
+    s5 = mock_state("ucam-mock-cam5-axis-vapix-1")
+    check("re-apply pushes the new IANA timezone",
+          s5["timezone"]["activeTimeZone"] == "Asia/Tokyo", s5["timezone"]["activeTimeZone"])
+    _, page = api("GET", f"/assets?subnet={subnet}&ntp=configured", tok)
+    ips = {a["ip"] for a in page["items"]}
+    check("Axis camera appears in the ntp=configured filter", cams["vapix"] in ips, str(ips))
 
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})
