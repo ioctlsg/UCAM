@@ -7,6 +7,8 @@ than one /24 at a time even for a /16 job (256 chained tasks).
 
 import logging
 
+from celery.signals import worker_ready
+
 from . import vault
 from .celery_app import app
 from .config import settings
@@ -591,3 +593,57 @@ def ntp_run(job_id: int, camera_user: str, camera_password: str) -> None:
          job_id),
     )
     log.info("ntp %s job %s %s over %d targets", job["mode"], job_id, status, done)
+
+
+# ---------------------------------------------------------------------------
+# Boot reconciliation: scans must survive deploys
+#
+# A worker container restart (deploy, crash, host reboot) kills whatever /24
+# was in flight and, with acks_late, may even re-deliver a task whose job has
+# since been cancelled. Without this sweep the ledger keeps a zombie "running"
+# task forever and new scans queue behind nothing. Runs once per worker boot;
+# tasks younger than the stale window are left alone because a genuinely
+# running scan looks identical from the database's point of view.
+# ---------------------------------------------------------------------------
+
+STALE_SCAN_MINUTES = 10
+
+
+@worker_ready.connect
+def reconcile_scan_state(*_a, **_kw) -> None:
+    try:
+        stale = query(
+            "SELECT id, job_id, subnet::text AS subnet FROM subnet_tasks"
+            " WHERE status = 'running' AND started_at < now() - (%s || ' minutes')::interval",
+            (STALE_SCAN_MINUTES,),
+        )
+        for t in stale:
+            execute(
+                "UPDATE subnet_tasks SET status = 'failed',"
+                " error = 'interrupted by worker restart', finished_at = now() WHERE id = %s",
+                (t["id"],),
+            )
+            log.warning("reconciled interrupted scan task %s (%s)", t["id"], t["subnet"])
+        for job_id in sorted({t["job_id"] for t in stale}):
+            _refresh_job_counters(job_id)
+            _continue_or_finalize(job_id)
+
+        # a 'running' job whose chain died with the old worker (nothing running,
+        # nothing pending, no recent task activity): restart the chain safely
+        orphans = query(
+            "SELECT j.id FROM scan_jobs j WHERE j.status = 'running'"
+            " AND NOT EXISTS (SELECT 1 FROM subnet_tasks t WHERE t.job_id = j.id"
+            "                 AND t.status IN ('running', 'pending'))"
+            " AND NOT EXISTS (SELECT 1 FROM subnet_tasks t WHERE t.job_id = j.id"
+            "                 AND t.status = 'done' AND t.finished_at > now() - (%s || ' minutes')::interval)"
+            " AND NOT EXISTS (SELECT 1 FROM subnet_tasks t WHERE t.job_id = j.id"
+            "                 AND coalesce(t.started_at, t.finished_at) > now() - (%s || ' minutes')::interval)",
+            (STALE_SCAN_MINUTES, STALE_SCAN_MINUTES),
+        )
+        for j in orphans:
+            _refresh_job_counters(j["id"])
+            _continue_or_finalize(j["id"])
+            log.warning("reconciled orphaned scan job %s", j["id"])
+    except Exception:
+        # reconciliation is best-effort: never stop the worker over it
+        log.exception("scan-state reconciliation failed")
