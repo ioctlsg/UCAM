@@ -136,10 +136,12 @@
     <section class="card">
       <h2>New scan</h2>
       <div class="toolbar">
-        <input id="scan-target" placeholder="Target CIDR, e.g. 10.0.0.0/16">
+        <input id="scan-target" placeholder="Target CIDR or single IP, e.g. 10.0.0.0/16 or 10.0.5.64">
         <button id="scan-start" class="primary">Start scan</button>
       </div>
-      <p class="muted">Targets up to /16. The scanner processes one /24 at a time (a /16 = 256 rounds).</p>
+      <p class="muted">Targets up to /16. The scanner processes one /24 at a time (a /16 = 256 rounds).
+        A single IP or a range finer than /24 (e.g. 10.0.5.64 or 10.0.5.128/25) is probed as one
+        pinpoint unit - it finishes in seconds, useful when a whole /24 crawls behind a firewall.</p>
       <p id="scan-error" class="error"></p>
     </section>
     <section class="card table-wrap">

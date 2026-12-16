@@ -649,6 +649,22 @@ def main():
     api("PATCH", f"/assets/{ids[cams['cam1']]}", tok,
         json={"description": "", "lat": None, "lng": None})
 
+    # --- pinpoint scan: a single address is one fast scan unit ---
+    code, pin = api("POST", "/scans", tok, json={"target": cams["cam1"]})
+    check("single-IP scan accepted", code == 200 and pin["total_subnets"] == 1, json.dumps(pin))
+    done = wait_for(lambda: next((j for j in api("GET", "/scans", tok)[1]["items"]
+                                  if j["id"] == pin["id"]
+                                  and j["status"] in ("completed", "failed", "cancelled", "aborted")), None),
+                    timeout=240)
+    check("single-IP scan completes", done and done["status"] == "completed", json.dumps(done or pin))
+    _, pinrow = api("GET", f"/assets?q={cams['cam1']}", tok)
+    check("pinpoint scan refreshed the asset",
+          any(a["ip"] == cams["cam1"] for a in pinrow["items"]))
+    # /25-style small ranges are allowed too (one unit, not expanded);
+    # oversized targets keep being refused
+    code, _ = api("POST", "/scans", tok, expect=(422,), json={"target": "10.0.0.0/8"})
+    check("oversized target still refused (422)", code == 422)
+
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})
     agent_tok = t["token"]

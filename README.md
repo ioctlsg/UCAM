@@ -103,6 +103,8 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 
 **Discovery (from IPAsset):**
 - Target CIDR up to /16, expanded to **/24 units processed one at a time** (resumable, cancellable).
+- Pinpoint targets too: a single IP (`10.0.5.64`) or any range finer than /24 (e.g. `/25`) is scanned
+  as one unit - finishes in seconds even when the enclosing /24 crawls behind dropping firewalls.
 - Ping sweep, then `-sV` version detection (+ `-O` OS fingerprinting where raw sockets work).
 - Searchable, sortable (numeric IP order), subnet-grouped inventory; CSV export of the filtered view.
 
