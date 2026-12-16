@@ -95,3 +95,22 @@ def cancel_scan(job_id: int, principal: dict = Depends(require_scope("scan"))):
     )
     audit(principal["actor"], "scan.cancel", f"scan #{job_id}")
     return query("SELECT * FROM scan_jobs WHERE id = %s", (job_id,), one=True)
+
+
+@router.delete("/{job_id}")
+def delete_scan(job_id: int, principal: dict = Depends(require_scope("scan"))):
+    """Forget a finished scan from the history (its /24 task rows go with it).
+
+    Inventory rows are untouched - deleting the record of a scan does not
+    delete what it found (use DELETE /api/assets?subnet= for that). A
+    running scan must be cancelled first.
+    """
+    job = query("SELECT id, status, target_cidr::text AS target_cidr FROM scan_jobs WHERE id = %s",
+                (job_id,), one=True)
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    if job["status"] in ("pending", "running"):
+        raise HTTPException(status_code=409, detail="cancel the scan before deleting it")
+    execute("DELETE FROM scan_jobs WHERE id = %s", (job_id,))
+    audit(principal["actor"], "scan.delete", job["target_cidr"], f"scan #{job_id} removed from history")
+    return {"deleted": job_id}

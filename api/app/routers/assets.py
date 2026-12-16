@@ -413,3 +413,37 @@ def get_asset(asset_id: int, principal: dict = Depends(require_scope("read"))):
         (asset_id,),
     )
     return asset
+
+
+@router.delete("/{asset_id}")
+def delete_asset(asset_id: int, principal: dict = Depends(require_scope("scan"))):
+    """Remove one asset from the inventory (its port rows go with it).
+
+    For clearing stale or wrong rows - e.g. a host that only a middlebox
+    ever answered for. Scan history and the audit ledger are kept; a future
+    scan simply re-adds the address if it answers again. Saved vault
+    credentials for the IP are NOT removed (they belong to whoever lives at
+    that address next), and VMs hosted on this asset are detached, not
+    deleted.
+    """
+    asset = query("SELECT id, host(ip) AS ip FROM ip_assets WHERE id = %s", (asset_id,), one=True)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    execute("DELETE FROM ip_assets WHERE id = %s", (asset_id,))
+    audit(principal["actor"], "asset.delete", asset["ip"], "removed from inventory")
+    return {"deleted": asset_id, "ip": asset["ip"]}
+
+
+@router.delete("")
+def delete_assets(
+    principal: dict = Depends(require_scope("scan")),
+    subnet: str = Query(..., description="Delete every asset in this CIDR, e.g. 10.0.5.0/24"),
+):
+    """Bulk-clear an inventory range (a subnet scanned empty in reality but
+    still full of ghosts from earlier, less strict scans). Audited."""
+    net = _check_subnet(subnet)
+    if not net:
+        raise HTTPException(status_code=422, detail="subnet must be a valid CIDR")
+    gone = query("DELETE FROM ip_assets WHERE ip <<= %s::cidr RETURNING host(ip) AS ip", (net,))
+    audit(principal["actor"], "asset.purge", net, f"{len(gone)} assets removed")
+    return {"subnet": net, "deleted": len(gone)}

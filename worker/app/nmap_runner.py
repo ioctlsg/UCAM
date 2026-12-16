@@ -1,10 +1,22 @@
 """Thin Nmap wrapper: run scans, return parsed hosts.
 
-Two phases per /24:
-  1. Host discovery (ping sweep, `-sn`). If raw sockets are unavailable
-     (e.g. Docker Desktop for Windows), falls back to a TCP-connect
-     discovery scan.
-  2. Version detection (`-sV`) against the live hosts found in phase 1.
+Two phases per /24, following the Nmap Reference Guide's host-discovery
+recommendations for scanning ACROSS routers/firewalls:
+
+  1. Host discovery with EXPLICIT probes only: ICMP echo (-PE) plus TCP SYN
+     ping (-PS) to common host/camera ports. The default probe set is
+     deliberately not used: it also sends ICMP timestamp/address-mask and
+     TCP ACK probes, and stateful firewalls and routers love to answer
+     THOSE on behalf of an entirely silent subnet (see nmap book, ACK-scan
+     chapter, and nmap/nmap#595 on spoofed RSTs). That is why an empty
+     /24 used to come back "alive". As a second line of defence a host is
+     only trusted when nmap's own up-reason is physically attributable to
+     the target itself: echo-reply, syn-ack, conn-refused (a real RST
+     from a closed port), arp-response, timestamp-reply. Reasons like
+     admin-prohibited / reset come from middleboxes, not from the host.
+  2. Fast port scan of the discovered hosts (no -sV), then -sV version
+     detection aimed ONLY at the ports that actually answered. Version
+     probing a filtered /24 with top-100 is what made jobs run for hours.
 """
 
 import os
@@ -24,6 +36,24 @@ _RAW_SOCKET_HINTS = (
     "couldn't find device",
     "PcapErrno",
 )
+
+# TCP SYN-ping ports: everyday infrastructure + the camera estate (RTSP 554,
+# Hikvision 8000, alt-HTTP 8080/8443). A SYN to a CLOSED port also counts as
+# an answer (RST/conn-refused) - the host exists even when everything is
+# filtered - while a silent subnet stays silent under every probe.
+_DISCOVERY_PORTS = "21,22,23,25,53,80,443,554,1723,3389,8000,8080,8443"
+
+# nmap <status reason=...> values that can only be produced by the target
+# itself. Anything else (admin-prohibited, reset, echo from a middlebox...)
+# is somebody answering FOR the target and is discarded.
+_TRUSTED_UP_REASONS = {
+    "echo-reply",
+    "echo",
+    "syn-ack",
+    "conn-refused",
+    "arp-response",
+    "timestamp-reply",
+}
 
 
 def _run(args: list[str], timeout: int) -> ET.Element:
@@ -55,12 +85,21 @@ def _run(args: list[str], timeout: int) -> ET.Element:
             pass
 
 
-def _hosts_from_root(root: ET.Element, os_min_accuracy: int = 0) -> list[dict]:
-    """Flatten nmap XML into host dicts."""
+def _hosts_from_root(
+    root: ET.Element, os_min_accuracy: int = 0, trusted_only: bool = False
+) -> list[dict]:
+    """Flatten nmap XML into host dicts.
+
+    trusted_only=True drops hosts nmap marked up for a reason that a
+    middlebox (firewall/router) could have produced on the target's behalf.
+    """
     hosts: list[dict] = []
     for host in root.findall("host"):
         status = host.find("status")
         if status is None or status.get("state") != "up":
+            continue
+        reason = (status.get("reason") or "").lower()
+        if trusted_only and reason and reason not in _TRUSTED_UP_REASONS:
             continue
         ip = mac = hostname = os_guess = None
         for addr in host.findall("address"):
@@ -107,21 +146,29 @@ def _hosts_from_root(root: ET.Element, os_min_accuracy: int = 0) -> list[dict]:
 
 
 def discover(subnet: str, timing: str, timeout: int) -> tuple[list[dict], bool]:
-    """Phase 1: find live hosts in a /24.
+    """Phase 1: find live hosts in a subnet.
 
-    Returns (hosts, reliable). reliable=False means the ICMP/ARP ping sweep
-    was unavailable and a coarse TCP-connect fallback was used, so absence of
-    a host does not prove it is gone.
+    Returns (hosts, reliable). reliable=False means the SYN/ICMP ping sweep
+    was unavailable (no raw sockets) and a coarse TCP-connect fallback was
+    used, so absence of a host does not prove it is gone.
     """
     try:
-        root = _run(["-sn", "-T" + timing, subnet], timeout)
-        return _hosts_from_root(root), True
+        # -PR keeps ARP ping for directly connected subnets (nmap's most
+        # reliable LAN detector); -PE/-PS cover everything behind a router,
+        # where ARP cannot reach and middleboxes spoof the default probes.
+        root = _run(
+            ["-sn", "-n", "-PR", "-PE", f"-PS{_DISCOVERY_PORTS}", "-T" + timing, subnet],
+            timeout,
+        )
+        return _hosts_from_root(root, trusted_only=True), True
     except NmapError as e:
         if not str(e).startswith("RAW_SOCKETS"):
             raise
-        # Docker Desktop / unprivileged fallback: TCP connect to common ports
+        # Docker Desktop / unprivileged fallback: a full TCP connect probe of
+        # ten ports. Only real OPEN ports count as proof of life; connect
+        # scans get no up-reason attribute, so no middlebox RST can qualify.
         root = _run(
-            ["-Pn", "-sT", "-T" + timing, "--top-ports", "10", subnet],
+            ["-Pn", "-n", "-sT", "-T" + timing, "--top-ports", "10", subnet],
             timeout,
         )
         return [h for h in _hosts_from_root(root) if any(p["state"] == "open" for p in h["ports"])], False
@@ -137,12 +184,15 @@ def version_detect(
     raw_ok: bool = True,
     os_min_accuracy: int = 0,
 ) -> list[dict]:
-    """Phase 2: service/version detection against live hosts, in batches.
+    """Phase 2: port scan the discovered hosts, then version-detect the open ones.
 
-    os_detect=True adds `-O` (TCP/IP-stack fingerprinting) to the same pass.
-    Nmap refuses `-O` on connect scans, so OS detection only engages when
-    raw_ok=True — i.e. the ping sweep proved raw sockets work, and we let
-    Nmap use its default SYN scan instead of forcing -sT.
+    Fast pass (per batch): top-ports scan without -sV (plus -O stack
+    fingerprinting when raw sockets are available - nmap refuses -O on
+    connect scans). Slow pass: -sV limited to the exact ports that answered,
+    batched per identical open-port set. This is the nmap-recommended
+    order, and the reason filtered subnets no longer take hours.
+
+    Returns one dict per host with open ports merged in.
     """
     results: list[dict] = []
     port_args = ["--top-ports", ports_spec.split("-", 1)[1]] if ports_spec.startswith("top-") else ["-p", ports_spec]
@@ -150,6 +200,36 @@ def version_detect(
     os_args = ["-O"] if os_detect and raw_ok else []
     for i in range(0, len(ips), batch_size):
         batch = ips[i : i + batch_size]
-        root = _run(["-Pn", "-sV", "-T" + timing, *port_args, *scan_args, *os_args, *batch], timeout)
-        results.extend(_hosts_from_root(root, os_min_accuracy))
+        root = _run(["-Pn", "-T" + timing, *port_args, *scan_args, *os_args, *batch], timeout)
+        hosts = _hosts_from_root(root, os_min_accuracy)
+        results.extend(hosts)
+
+        # -sV only where it can pay off: hosts with at least one open port.
+        # Hosts sharing an open-port set share one version scan.
+        by_ports: dict[tuple, list[dict]] = {}
+        for h in hosts:
+            open_ports = tuple(sorted({p["port"] for p in h["ports"] if p["state"] == "open"}))
+            if open_ports:
+                by_ports.setdefault(open_ports, []).append(h)
+        for open_ports, group in by_ports.items():
+            probe = ",".join(str(p) for p in open_ports[:64])
+            for j in range(0, len(group), batch_size):
+                chunk = group[j : j + batch_size]
+                vroot = _run(
+                    ["-Pn", "-n", "-sV", "-T" + timing, "-p", probe, *[h["ip"] for h in chunk]],
+                    timeout,
+                )
+                for vh in _hosts_from_root(vroot):
+                    target = next((h for h in chunk if h["ip"] == vh["ip"]), None)
+                    if target is None:
+                        continue
+                    vsvc = {(p["port"], p["protocol"]): p for p in vh["ports"]}
+                    for p in target["ports"]:
+                        src = vsvc.get((p["port"], p["protocol"]))
+                        if src:
+                            for key in ("service", "product", "version"):
+                                if src.get(key):
+                                    p[key] = src[key]
+                    if vh.get("mac") and not target.get("mac"):
+                        target["mac"] = vh["mac"]
     return results

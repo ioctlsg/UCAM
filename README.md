@@ -105,8 +105,25 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 - Target CIDR up to /16, expanded to **/24 units processed one at a time** (resumable, cancellable).
 - Pinpoint targets too: a single IP (`10.0.5.64`) or any range finer than /24 (e.g. `/25`) is scanned
   as one unit - finishes in seconds even when the enclosing /24 crawls behind dropping firewalls.
-- Ping sweep, then `-sV` version detection (+ `-O` OS fingerprinting where raw sockets work).
+- Trustworthy host discovery (nmap-reference style): ARP on the local LAN, ICMP echo + TCP
+  SYN ping (`-PE -PS22,80,443,554,8000,8080…`) across routers — and nmap's own up-reason must be
+  physically attributable to the target (`echo-reply/syn-ack/conn-refused/arp-response`). The old
+  default probe set let stateful firewalls answer ACK/ICMP-timestamp probes on behalf of silent
+  subnets, which is how an empty /24 came back "alive"; middlebox reasons are now discarded.
+- Port detection follows discovery in the recommended order: a fast top-ports scan of the hosts
+  that answered, then `-sV` version detection aimed **only at the ports that actually answered**
+  (+ `-O` OS fingerprinting where raw sockets work). Version-probing a filtered /24 is what made
+  jobs run for hours.
 - Searchable, sortable (numeric IP order), subnet-grouped inventory; CSV export of the filtered view.
+
+**Inventory hygiene (new):**
+- **Delete an asset** (✕ per row) or **erase a whole subnet** (subnet breadcrumb) to clear ghosts
+  left by earlier, less strict scans; port rows go with the asset, scan history is kept, and a
+  future scan re-adds addresses that genuinely answer. VMs hosted on a deleted asset are detached,
+  not deleted; saved vault credentials stay (whoever lives at that IP next may reuse them).
+- **Delete finished scans** from the history (running ones must be cancelled first).
+- Every delete is audited (`asset.delete`, `asset.purge`, `scan.delete`); API-token deletion
+  requires the `scan` scope.
 
 **Asset metadata — site, location, virtual hosts (new):**
 - Every asset carries operator-owned metadata: free-text **description**, **WGS84 position**
@@ -255,10 +272,12 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/auth/login` | Get JWT |
-| POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` | Discovery jobs |
+| POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` · DELETE `/api/scans/{id}` | Discovery jobs; delete only for finished jobs (409 otherwise) |
 | GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`no_credentials`/`not_hikvision`/`not_axis`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
+| DELETE | `/api/assets/{id}` | Remove one asset from the inventory (ports cascade; history kept; audited `asset.delete`) |
+| DELETE | `/api/assets?subnet=10.0.5.0/24` | Erase every inventory row in a CIDR (audited `asset.purge`) |
 | PATCH | `/api/assets/{id}` | `{"camera_vendor": "hikvision" | "none" | null}` — manual classification (audited); planned vendors are rejected until their engine ships. Also accepts operator metadata: `{"description"?, "lat"?, "lng"?, "is_virtual"?, "runs_on_id"?}` — coordinate pair/range rules, host must be a known asset, no self-host, no cycles (audited as `asset.details`) |
 | GET/PUT | `/api/syslog/endpoint` | Read / replace receiver (replacing re-locks the gate) |
 | POST | `/api/syslog/endpoint/test` | Send tokened TCP test message |

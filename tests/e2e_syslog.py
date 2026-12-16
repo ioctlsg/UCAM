@@ -665,6 +665,22 @@ def main():
     code, _ = api("POST", "/scans", tok, expect=(422,), json={"target": "10.0.0.0/8"})
     check("oversized target still refused (422)", code == 422)
 
+    # --- trust: a subnet where NOTHING answers must yield NO hosts ---
+    # 192.168.222.224/27 sits on the workers own bridge with no containers:
+    # ARP/echo/SYN probes all go unanswered, and any middlebox ICMP error is
+    # dropped by the up-reason filter. Ghost hosts came from exactly this.
+    code, empt = api("POST", "/scans", tok, json={"target": "192.168.222.224/27"})
+    check("silent-range scan accepted", code == 200)
+    edone = wait_for(lambda: next((j for j in api("GET", "/scans", tok)[1]["items"]
+                                   if j["id"] == empt["id"]
+                                   and j["status"] in ("completed", "failed", "cancelled")), None),
+                     timeout=240)
+    check("silent-range scan completes", edone and edone["status"] == "completed",
+          json.dumps(edone or empt))
+    _, ehosts = api("GET", "/assets?subnet=192.168.222.224/27", tok)
+    check("silent range reports NO hosts (no middlebox ghosts)",
+          ehosts["total"] == 0, json.dumps([a["ip"] for a in ehosts["items"]]))
+
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})
     agent_tok = t["token"]
@@ -674,16 +690,50 @@ def main():
     check("read token cannot start scans (scope)", code == 403)
     code, _ = api("POST", "/syslog/jobs", agent_tok, expect=(403,), json={"subnet": subnet, "mode": "audit"})
     check("read token cannot run hik jobs (scope)", code == 403)
+    code, _ = api("DELETE", "/assets/1", agent_tok, expect=(403,))
+    check("read token cannot delete assets (scope)", code == 403)
     _, toks = api("GET", "/tokens", tok)
     api("DELETE", f"/tokens/{toks[-1]['id']}", tok)
     code, _ = api("GET", "/assets?limit=1", agent_tok, expect=(401,))
     check("revoked token stops working", code == 401)
 
+    # --- delete functions: clear ghosts from the inventory, prune history ---
+    psql("INSERT INTO ip_assets (ip, alive) VALUES ('192.168.222.250', TRUE)"
+         " ON CONFLICT (ip) DO NOTHING;")
+    _, ghost = api("GET", "/assets?q=192.168.222.250", tok)
+    gid = ghost["items"][0]["id"]
+    api("DELETE", f"/assets/{gid}", tok)
+    code, _ = api("GET", f"/assets/{gid}", tok, expect=(404,))
+    check("asset delete removes the row (then 404)", code == 404)
+    code, _ = api("DELETE", f"/assets/{gid}", tok, expect=(404,))
+    check("deleting a gone asset again is a clean 404", code == 404)
+    psql("INSERT INTO ip_assets (ip, alive) VALUES ('192.168.222.248', TRUE), ('192.168.222.249', TRUE)"
+         " ON CONFLICT (ip) DO NOTHING;")
+    _, pre = api("GET", "/assets?subnet=192.168.222.224/27", tok)
+    _, purged = api("DELETE", "/assets?subnet=192.168.222.224/27", tok)
+    check("subnet erase clears the range",
+          purged["deleted"] == pre["total"] and pre["total"] >= 2, json.dumps(purged))
+    _, post = api("GET", "/assets?subnet=192.168.222.224/27", tok)
+    check("erased range stays empty", post["total"] == 0)
+    # scan history: finished jobs can be forgotten, running ones cannot
+    code, _ = api("DELETE", f"/scans/{empt['id']}", tok)
+    check("finished scan deleted from history", code == 200)
+    code, _ = api("GET", f"/scans/{empt['id']}", tok, expect=(404,))
+    check("deleted scan is gone (404)", code == 404)
+    _, live_scan = api("POST", "/scans", tok, json={"target": "192.168.222.224/27"})
+    code, _ = api("DELETE", f"/scans/{live_scan['id']}", tok, expect=(409,))
+    check("running scan refuses deletion until cancelled (409)", code == 409)
+    api("POST", f"/scans/{live_scan['id']}/cancel", tok)
+    api("DELETE", f"/scans/{live_scan['id']}", tok)
+    code, _ = api("GET", f"/scans/{live_scan['id']}", tok, expect=(404,))
+    check("cancelled scan then deletes cleanly", code == 404)
+
     # --- audit ledger recorded the journey ---
     rows = psql("SELECT action FROM action_audit ORDER BY id")
     for action in ("syslog.endpoint.set", "syslog.test", "syslog.confirm", "hik.audit", "hik.apply",
                    "ntp.endpoint.set", "ntp.test", "ntp.audit", "ntp.apply",
-                   "vault.set", "vault.delete", "token.create", "asset.vendor_set"):
+                   "vault.set", "vault.delete", "token.create", "asset.vendor_set",
+                   "asset.delete", "asset.purge", "scan.delete"):
         check(f"audit ledger has {action}", action in rows)
 
     print()

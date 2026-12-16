@@ -118,12 +118,22 @@ function refreshAssetView() {
   const crumb = $("#subnet-crumb");
   if (subnetFilter) {
     crumb.classList.remove("hidden");
-    crumb.innerHTML = `Assets in <b class="mono">${subnetFilter}</b> <button class="ghost" id="crumb-back">← all subnets</button>`;
+    crumb.innerHTML = `Assets in <b class="mono">${subnetFilter}</b> <button class="ghost" id="crumb-back">← all subnets</button> <button class="danger" id="crumb-purge" title="delete every inventory row in this subnet">Erase subnet</button>`;
     $("#crumb-back").onclick = () => {
       subnetFilter = null;
       mode = "subnets";
       setModeButtons();
       refreshAssetView();
+    };
+    $("#crumb-purge").onclick = async () => {
+      if (!confirm(`Erase the ENTIRE inventory of ${subnetFilter}?\nUse this when a subnet is really empty but old rows linger. Scans re-populate what actually answers; the action is audited.`)) return;
+      try {
+        const r = await api("/assets?subnet=" + encodeURIComponent(subnetFilter), { method: "DELETE" });
+        alert(`${r.deleted} asset(s) removed from ${subnetFilter}.`);
+        refreshAssetView();
+      } catch (err) {
+        alert(err.message);
+      }
     };
   } else if (hostedFilter) {
     crumb.classList.remove("hidden");
@@ -254,12 +264,24 @@ function siteCell(a) {
   if (a.hosted_count > 0)
     bits.push(`<span class="badge run vm-list" data-ip="${a.ip}" title="${a.hosted_count} virtual device(s) run on this asset — click to list them">hosts ${a.hosted_count}</span>`);
   bits.push(`<button class="ghost am-btn" data-id="${a.id}" title="description, position, virtual host">✎</button>`);
+  bits.push(`<button class="ghost am-del" data-id="${a.id}" data-ip="${a.ip}" title="remove this asset from the inventory">✕</button>`);
   return bits.join(" ");
 }
 
 function bindSiteCells(scope) {
   scope.querySelectorAll(".am-btn").forEach((b) =>
     b.addEventListener("click", () => openAssetModal(parseInt(b.dataset.id, 10)))
+  );
+  scope.querySelectorAll(".am-del").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm(`Remove ${b.dataset.ip} from the inventory?\nScan history is kept; a future scan re-adds the address if it answers again.`)) return;
+      try {
+        await api(`/assets/${b.dataset.id}`, { method: "DELETE" });
+        refreshAssetView();
+      } catch (err) {
+        alert(err.message);
+      }
+    })
   );
   scope.querySelectorAll(".vm-list").forEach((ch) =>
     ch.addEventListener("click", () => { hostedFilter = ch.dataset.ip; refreshAssetView(); })
@@ -471,7 +493,8 @@ async function refreshScans() {
         <td class="small">${fmtTime(j.started_at)}</td>
         <td>
           <button class="ghost" onclick="showSubnets(${j.id})">Details</button>
-          ${running ? `<button class="danger" onclick="cancelScan(${j.id})">Cancel</button>` : ""}
+          ${running ? `<button class="danger" onclick="cancelScan(${j.id})">Cancel</button>`
+                    : `<button class="danger" onclick="deleteScan(${j.id})">Delete</button>`}
         </td>
       </tr>`;
       })
@@ -505,6 +528,16 @@ $("#scan-start").addEventListener("click", async () => {
 window.cancelScan = async (id) => {
   if (!confirm(`Cancel scan #${id}?`)) return;
   await api(`/scans/${id}/cancel`, { method: "POST" });
+  refreshScans();
+};
+
+window.deleteScan = async (id) => {
+  if (!confirm(`Forget scan #${id} from the history?\nWhat it found stays in the inventory.`)) return;
+  try {
+    await api(`/scans/${id}`, { method: "DELETE" });
+  } catch (err) {
+    alert(err.message);
+  }
   refreshScans();
 };
 
