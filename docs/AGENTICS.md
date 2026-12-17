@@ -3,6 +3,9 @@
 UCAM v1 ships the *foundations* an agent needs; it does not ship an agent. This document
 records what is already in place and the decision points for the agentic phase, including
 when (and whether) to adopt [NVIDIA Auto Ontology](https://github.com/NVIDIA/auto-ontology).
+The README's architecture diagram shows the intended shape: an ontology engine sits at
+Tier 4 as a **read-only consumer** of the curated views (`ucam_agent` role) — never a
+system of record, never a write path.
 
 ## What is already agent-ready in v1
 

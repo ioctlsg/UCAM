@@ -238,9 +238,25 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 │  db (PostgreSQL) — ip_assets (+syslog/NTP state) · asset_ports ·    │
 │  scan_jobs · subnet_tasks · syslog/ntp_endpoints · hik/ntp_jobs ·   │
 │  camera_credentials (encrypted) · hik_camera_results · action_audit │
-│  · api_tokens · users · v_* views                                   │
+│  · api_tokens · users · oui_vendors · v_* curated read views        │
+└──────────────────────────────┬──────────────────────────────────────┘
+                               │ read-only exit: ucam_agent role —
+                               │ curated v_* views + oui_vendors only,
+                               │ never base tables, never credentials
+┌──────────────────────────────▼─ Tier 4: Ontology (optional) ────────┐
+│  ontology engine / MCP gateway (e.g. Auto Ontology stack), running  │
+│  OUTSIDE the default compose: compiles schema COMMENTs + views into │
+│  semantic terms/triples, or exposes them to agents as MCP tools.    │
+│  Read-only — UCAM's Postgres stays the system of record; write      │
+│  paths through UCAM's own gated API only. docs/AGENTICS.md          │
 └─────────────────────────────────────────────────────────────────────┘
 ```
+
+An ontology engine is a **pluggable consumer, never a source of truth**: it derives
+semantic terms from the documented schema and the curated views through the read-only
+`ucam_agent` role, and any consequential write still has to come back through UCAM's
+gated API. Nothing runs at Tier 4 by default — see [`docs/AGENTICS.md`](docs/AGENTICS.md)
+for what shipping one would take.
 
 ## Quick start
 
