@@ -125,6 +125,23 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 - Every delete is audited (`asset.delete`, `asset.purge`, `scan.delete`); API-token deletion
   requires the `scan` scope.
 
+**Camera detection (new):**
+- `oui_vendors` holds the **full IEEE OUI registry** (~40k MAC prefixes), stamped with a coarse
+  `device_class`: `camera` (registrant primarily builds surveillance gear — Hikvision, Dahua,
+  Axis, Hanwha, Uniview…), `hypervisor`, or `other`. Extend coverage with one `INSERT` — no
+  redeploy. It also fills the inventory's `vendor` column whenever ARP reveals a MAC.
+- Every scan correlates the evidence a camera leaves behind and stores it per asset as
+  `camera_suggested` + `camera_suggested_reason` (evidence with receipts, e.g.
+  `MAC 00:BC:99:11:22:33 (Hangzhou Hikvision…); RTSP/554; banner Hikvision ISAPI`):
+  - **suggests on its own:** camera-class OUI · open RTSP/554 · open 37777 (Dahua) · a service
+    banner naming surveillance firmware (ONVIF/ISAPI/VAPIX/…) — the banner signal also works
+    across routers, where MACs are invisible (ARP never leaves the local segment);
+  - **recorded, never sufficient alone:** Hikvision private 8000 (legitimate things live there too).
+- The suggestion is **an opinion, never a switch**: it shows a 📷 hint with its evidence in the
+  tooltip, feeds the `Camera:` filter (suggested / classified / unclassified) and CSV
+  (`camera_suggested, camera_reason`), but only the operator's dropdown pick activates an engine.
+  A media server that merely serves RTSP gets suggested, never classified.
+
 **Asset metadata — site, location, virtual hosts (new):**
 - Every asset carries operator-owned metadata: free-text **description**, **WGS84 position**
   (manual lat/lng, pair-checked and range-checked in API *and* database) — no map-tile
@@ -273,7 +290,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 |---|---|---|
 | POST | `/api/auth/login` | Get JWT |
 | POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` · DELETE `/api/scans/{id}` | Discovery jobs; delete only for finished jobs (409 otherwise) |
-| GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`no_credentials`/`not_hikvision`/`not_axis`) |
+| GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&camera=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`no_credentials`/`not_hikvision`/`not_axis`; `camera`: `suggested`/`classified`/`unclassified`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
 | DELETE | `/api/assets/{id}` | Remove one asset from the inventory (ports cascade; history kept; audited `asset.delete`) |

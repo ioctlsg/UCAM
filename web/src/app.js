@@ -89,6 +89,7 @@ function filters() {
   const ntp = $("#asset-ntp").value;
   const geo = $("#asset-geo").value;
   const virt = $("#asset-virtual").value;
+  const camera = $("#asset-camera").value;
   let s = "";
   if (q) s += "&q=" + q;
   if (alive) s += "&alive=" + alive;
@@ -96,6 +97,7 @@ function filters() {
   if (ntp) s += "&ntp=" + ntp;
   if (geo) s += "&geo=" + geo;
   if (virt) s += "&virtual=" + virt;
+  if (camera) s += "&camera=" + camera;
   if (hostedFilter) s += "&runs_on=" + encodeURIComponent(hostedFilter);
   return s;
 }
@@ -433,6 +435,10 @@ $("#asset-virtual").addEventListener("change", () => {
   page = snetPage = 0;
   refreshAssetView();
 });
+$("#asset-camera").addEventListener("change", () => {
+  page = snetPage = 0;
+  refreshAssetView();
+});
 $("#page-prev").addEventListener("click", () => {
   if (page > 0) {
     page--;
@@ -725,10 +731,13 @@ function cameraCellAsset(a) {
   const identity = a.device_model
     ? `<div class="small"><span class="strong">${a.device_model}</span>${a.firmware_version ? " · fw " + a.firmware_version : ""}</div>`
     : "";
-  if (!a.camera_asset && !a.hik_suggested) return identity;
+  if (!a.camera_asset && !a.hik_suggested && !a.camera_suggested) return identity;
   const hint = a.hik_suggested && !a.camera_vendor ? ' style="border-color: var(--run)"' : "";
   const suggest = a.hik_suggested && !a.camera_vendor
     ? '<div class="small" style="color:var(--run)">Additional camera configuration</div>'
+    : "";
+  const camHint = a.camera_suggested && !a.camera_vendor
+    ? `<div class="small" title="${escAttr("Scanner suggests a camera — evidence: " + (a.camera_suggested_reason || "—") + ". Classification stays yours; pick a vendor to activate an engine.")}" style="color:var(--run)">📷 camera likely</div>`
     : "";
   const title =
     "Which camera API should UCAM use for this asset? Selecting a vendor activates that vendor's " +
@@ -736,7 +745,7 @@ function cameraCellAsset(a) {
     "vendor API for an asset you have not selected. 'Not a camera' silences it.";
   return (
     `<select class="vendor-select small" data-id="${a.id}"${hint} title="${title}">${vendorOptions(a)}</select>` +
-    suggest + identity
+    suggest + camHint + identity
   );
 }
 

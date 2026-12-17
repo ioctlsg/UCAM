@@ -14,7 +14,7 @@ from .celery_app import app
 from .config import settings
 from .db import execute, get_conn, query
 from .nmap_runner import discover, version_detect
-from .vendors import vendor_from_mac
+from .vendors import camera_evidence, lookup_oui
 
 log = logging.getLogger("ucam.worker")
 
@@ -29,8 +29,9 @@ def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
             for h in hosts:
                 cur.execute(
                     """
-                    INSERT INTO ip_assets (ip, mac, vendor, hostname, os_guess, alive, last_seen, last_job_id)
-                    VALUES (%s::inet, %s, %s, %s, %s, TRUE, now(), %s)
+                    INSERT INTO ip_assets (ip, mac, vendor, hostname, os_guess, alive, last_seen, last_job_id,
+                                           camera_suggested, camera_suggested_reason)
+                    VALUES (%s::inet, %s, %s, %s, %s, TRUE, now(), %s, %s, %s)
                     ON CONFLICT (ip) DO UPDATE SET
                         last_seen = now(),
                         alive = TRUE,
@@ -38,11 +39,14 @@ def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
                         vendor = COALESCE(EXCLUDED.vendor, ip_assets.vendor),
                         hostname = COALESCE(EXCLUDED.hostname, ip_assets.hostname),
                         os_guess = COALESCE(EXCLUDED.os_guess, ip_assets.os_guess),
-                        last_job_id = EXCLUDED.last_job_id
+                        last_job_id = EXCLUDED.last_job_id,
+                        camera_suggested = EXCLUDED.camera_suggested,
+                        camera_suggested_reason = EXCLUDED.camera_suggested_reason
                     RETURNING id
                     """,
-                    (h["ip"], h.get("mac"), vendor_from_mac(h.get("mac")), h.get("hostname"),
-                     h.get("os_guess"), job_id),
+                    (h["ip"], h.get("mac"), h.get("oui_vendor"), h.get("hostname"),
+                     h.get("os_guess"), job_id,
+                     h.get("camera_suggested"), h.get("camera_suggested_reason")),
                 )
                 asset_id = cur.fetchone()[0]
                 for p in h.get("ports", []):
@@ -156,6 +160,22 @@ def scan_subnet(self, subnet_task_id: int) -> None:
                         merged[key] = h[key]
 
         final_hosts = list(by_ip.values())
+
+        # Correlate OUI vendor + ports + banners into the camera opinion.
+        # The effective MAC is this scan's, or the one learned earlier when
+        # ARP could not reach the target (routed subnets never reveal MACs).
+        known = {
+            r["ip"]: r["mac"]
+            for r in query("SELECT host(ip) AS ip, mac FROM ip_assets WHERE ip <<= %s::cidr", (subnet,))
+        }
+        for h in final_hosts:
+            mac = h.get("mac") or known.get(h["ip"])
+            h["mac"] = mac
+            oui_vendor, oui_class = lookup_oui(mac)
+            if oui_vendor:
+                h["oui_vendor"] = oui_vendor
+            h["camera_suggested"], h["camera_suggested_reason"] = camera_evidence(h, oui_vendor, oui_class)
+
         _upsert_assets(job["id"], final_hosts)
         if reliable:
             _mark_unseen_dead(subnet, [h["ip"] for h in final_hosts])

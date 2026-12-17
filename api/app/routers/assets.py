@@ -60,6 +60,7 @@ SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.device_model, a.firmware_version, a.firmware_release_date, a.serial_number,
        a.hardware_version, a.device_type, a.device_checked_at,
        a.camera_vendor,
+       a.camera_suggested, a.camera_suggested_reason,
        a.description, a.lat, a.lng, a.is_virtual, a.runs_on_id,
        (SELECT host(h.ip) FROM ip_assets h WHERE h.id = a.runs_on_id) AS runs_on_ip,
        (SELECT count(*) FROM ip_assets v WHERE v.runs_on_id = a.id) AS hosted_count,
@@ -79,7 +80,7 @@ LEFT JOIN asset_ports p ON p.asset_id = a.id
 
 
 def _where(q: str | None, alive: bool | None, syslog: str | None = None, ntp: str | None = None,
-           geo: str | None = None, virtual: str | None = None):
+           geo: str | None = None, virtual: str | None = None, camera: str | None = None):
     clauses, params = [], []
     if q:
         clauses.append(
@@ -110,6 +111,12 @@ def _where(q: str | None, alive: bool | None, syslog: str | None = None, ntp: st
         clauses.append("NOT a.is_virtual")
     elif virtual == "unhosted":
         clauses.append("a.is_virtual AND a.runs_on_id IS NULL")
+    if camera == "suggested":
+        clauses.append("a.camera_suggested")
+    elif camera == "classified":
+        clauses.append("a.camera_vendor IS NOT NULL AND a.camera_vendor <> 'none'")
+    elif camera == "unclassified":
+        clauses.append("a.camera_vendor IS NULL")
     return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
 
 
@@ -194,13 +201,14 @@ def list_assets(
     ntp: str | None = Query(default=None, description="NTP filter: none|configured|would_change|needs_review|failed|not_hikvision|not_axis|no_credentials"),
     geo: str | None = Query(default=None, description="Location filter: missing|set"),
     virtual: str | None = Query(default=None, description="Device filter: virtual|physical|unhosted (virtual without a host tag)"),
+    camera: str | None = Query(default=None, description="Camera filter: suggested (scanner opinion)|classified (you picked a vendor)|unclassified"),
     runs_on: str | None = Query(default=None, description="Only VMs hosted on this asset IP"),
     sort: str = Query(default="last_seen"),
     dir: str = Query(default="desc"),
     limit: int = Query(default=50, le=500),
     offset: int = Query(default=0, ge=0),
 ):
-    where, params = _where(q, alive, syslog, ntp, geo, virtual)
+    where, params = _where(q, alive, syslog, ntp, geo, virtual, camera)
     if runs_on:
         where = (where + " AND " if where else "WHERE ") + \
             "a.runs_on_id = (SELECT id FROM ip_assets WHERE ip = %s::inet)"
@@ -227,9 +235,10 @@ def export_assets(
     ntp: str | None = None,
     geo: str | None = None,
     virtual: str | None = None,
+    camera: str | None = None,
 ):
     """Download the inventory as CSV. Honours the same filters as the list view."""
-    where, params = _where(q, alive, syslog, ntp, geo, virtual)
+    where, params = _where(q, alive, syslog, ntp, geo, virtual, camera)
     net = _check_subnet(subnet)
     if net:
         where = (where + " AND " if where else "WHERE ") + "a.ip <<= %s::cidr"
@@ -238,7 +247,7 @@ def export_assets(
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "description", "lat", "lng",
-                     "virtual", "runs_on_ip", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "ntp_status", "ntp_server", "services", "first_seen", "last_seen"])
+                     "virtual", "runs_on_ip", "camera_suggested", "camera_reason", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "ntp_status", "ntp_server", "services", "first_seen", "last_seen"])
     for a in rows:
         writer.writerow(
             [
@@ -253,6 +262,8 @@ def export_assets(
                 "" if a["lng"] is None else a["lng"],
                 "yes" if a["is_virtual"] else "",
                 a["runs_on_ip"] or "",
+                "yes" if a["camera_suggested"] else "",
+                a["camera_suggested_reason"] or "",
                 a["camera_vendor"] or "",
                 a["device_model"] or "",
                 a["firmware_version"] or "",

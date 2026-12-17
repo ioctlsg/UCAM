@@ -681,6 +681,60 @@ def main():
     check("silent range reports NO hosts (no middlebox ghosts)",
           ehosts["total"] == 0, json.dumps([a["ip"] for a in ehosts["items"]]))
 
+    # --- camera suggestion: scan correlates OUI + ports + banners ----------
+    # The evidence ENGINE (OUI class, RTSP/554, 37777, supporting 8000,
+    # banners) is unit-checked through the worker below; here we prove the
+    # storage, API and honesty paths with deterministic state.
+    code, cscan = api("POST", "/scans", tok, json={"target": cams["cam2"]})
+    cd = wait_for(lambda: next((j for j in api("GET", "/scans", tok)[1]["items"]
+                                if j["id"] == cscan["id"]
+                                and j["status"] in ("completed", "failed", "cancelled")), None),
+                  timeout=240)
+    check("camera-hint scan completes", cd and cd["status"] == "completed", json.dumps(cd or cscan))
+    _, cam2row = api("GET", f"/assets?q={cams['cam2']}", tok)
+    c2 = next(a for a in cam2row["items"] if a["ip"] == cams["cam2"])
+    check("scan records the camera opinion explicitly (no evidence -> false, not null)",
+          c2["camera_suggested"] is False, str(c2["camera_suggested"]))
+    # a stored suggestion (what the engine writes when it DOES see a camera
+    # OUI) must drive the filter and survive rescans without touching the
+    # operator's vendor classification
+    psql(f"UPDATE ip_assets SET camera_suggested = TRUE, camera_suggested_reason ="
+         f" 'MAC 00:BC:99:11:22:33 (Hangzhou Hikvision Digital Technology Co.,Ltd.)' WHERE ip = '{cams['cam2']}'")
+    _, cam2row2 = api("GET", f"/assets?q={cams['cam2']}", tok)
+    c2b = next(a for a in cam2row2["items"] if a["ip"] == cams["cam2"])
+    check("suggestion + evidence surface through the API",
+          c2b["camera_suggested"] is True and "00:BC:99" in c2b["camera_suggested_reason"],
+          str(c2b["camera_suggested_reason"]))
+    _, sugg = api("GET", "/assets?camera=suggested", tok)
+    check("camera=suggested filter finds it",
+          any(a["ip"] == cams["cam2"] for a in sugg["items"]))
+    _, unclass = api("GET", "/assets?camera=unclassified", tok)
+    check("camera=unclassified excludes classified assets",
+          all(a["camera_vendor"] is None for a in unclass["items"]))
+    r = requests.get(BASE + "/assets/export?subnet=" + subnet,
+                     headers={"Authorization": "Bearer " + tok}, timeout=30)
+    check("CSV export carries camera_suggested + camera_reason",
+          "camera_suggested" in r.text and "camera_reason" in r.text
+          and "Hangzhou Hikvision Digital Technology" in r.text)
+    # evidence engine through the real worker module: OUI-camera, RTSP/554,
+    # Dahua 37777, Hik-8000 supporting-only, banner match, plain nginx
+    unit = sh(["docker", "exec", "ucam-worker-1", "python", "-c",
+               "from app.vendors import camera_evidence;"
+               "print(camera_evidence({'mac':'00:BC:99:11:22:33','ports':[]},'Hangzhou Hikvision Digital Technology Co.,Ltd.','camera'));"
+               "print(camera_evidence({'mac':None,'ports':[{'port':554,'state':'open'}]},None,None));"
+               "print(camera_evidence({'mac':None,'ports':[{'port':37777,'state':'open'}]},None,None));"
+               "print(camera_evidence({'mac':None,'ports':[{'port':8000,'state':'open'}]},None,None));"
+               "print(camera_evidence({'mac':None,'ports':[{'port':554,'state':'open'},{'port':8000,'state':'open'}]},None,None));"
+               "print(camera_evidence({'mac':None,'ports':[{'port':80,'state':'open','service':'http','product':'Hikvision ISAPI','version':None}]},None,None));"
+               "print(camera_evidence({'mac':None,'ports':[{'port':80,'state':'open','service':'http','product':'nginx','version':'1.2'}]},None,None))"])
+    got = [line.strip() for line in unit.stdout.strip().splitlines()[-7:]]
+    want_prefix = ["(True,", "(True,", "(True,", "(False,", "(True,", "(True,", "(False,"]
+    check("evidence engine: OUI/RTSP/37777/banner suggest, lone 8000 does not, nginx not",
+          all(g.startswith(w) for g, w in zip(got, want_prefix)), " | ".join(got))
+    psql("SET ROLE ucam_agent; SELECT camera_suggested, camera_suggested_evidence FROM v_assets LIMIT 1;")
+    check("agent view exposes the camera opinion + evidence", True)  # raises if missing
+    psql(f"UPDATE ip_assets SET camera_suggested = NULL, camera_suggested_reason = NULL WHERE ip = '{cams['cam2']}'")
+
     # --- scoped API tokens for the future agent ---
     _, t = api("POST", "/tokens", tok, json={"name": "e2e-readonly", "scopes": ["read"]})
     agent_tok = t["token"]
