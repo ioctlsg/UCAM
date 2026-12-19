@@ -106,14 +106,22 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
 - Pinpoint targets too: a single IP (`10.0.5.64`) or any range finer than /24 (e.g. `/25`) is scanned
   as one unit - finishes in seconds even when the enclosing /24 crawls behind dropping firewalls.
 - Trustworthy host discovery (nmap-reference style): ARP on the local LAN, ICMP echo + TCP
-  SYN ping (`-PE -PS22,80,443,554,8000,8080…`) across routers — and nmap's own up-reason must be
+  SYN ping (`-PE -PS21,22,23,25,53,80,135,139,443,445,554,1723,3389,5060,8000,8080,8443…`)
+  across routers — and nmap's own up-reason must be
   physically attributable to the target (`echo-reply/syn-ack/conn-refused/arp-response`). The old
   default probe set let stateful firewalls answer ACK/ICMP-timestamp probes on behalf of silent
   subnets, which is how an empty /24 came back "alive"; middlebox reasons are now discarded.
-- Port detection follows discovery in the recommended order: a fast top-ports scan of the hosts
-  that answered, then `-sV` version detection aimed **only at the ports that actually answered**
-  (+ `-O` OS fingerprinting where raw sockets work). Version-probing a filtered /24 is what made
-  jobs run for hours.
+- Port detection follows discovery in the recommended order, at a **breadth you pick per scan**:
+  quick (top-100), **standard (top-1000 — Zenmap's `-A` parity, the default)** or full (all 65535).
+  Only hosts that answered discovery are port-scanned; then `-sV -sC` version+identity detection
+  fires at **only the ports that actually answered** (+ `-O --osscan-limit` where raw sockets work).
+  Version-probing a filtered /24 is what made jobs run for hours.
+- **Identity honesty**: the identity column shows 🏷 what the device *says it is* (HTTP page title,
+  TLS certificate name — from `-sC`) above 🔍 what we *fingerprinted* (`-O`), and an OS guess is
+  only stored at **≥90% nmap confidence**, always with its percentage. Single-open-port routers
+  used to inherit bogus "Windows Server" matches from partial probe data; `--osscan-limit` plus
+  the confidence gate ended that. `.1`/`.254` rows get a display-only `gw?` chip — gateway
+  addresses are exactly where fingerprints lie most often.
 - Searchable, sortable (numeric IP order), subnet-grouped inventory; CSV export of the filtered view.
 
 **Inventory hygiene (new):**
@@ -305,7 +313,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/auth/login` | Get JWT |
-| POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` · DELETE `/api/scans/{id}` | Discovery jobs; delete only for finished jobs (409 otherwise) |
+| POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` · DELETE `/api/scans/{id}` | Discovery jobs; `{"target": ..., "depth": "quick"|"standard"|"full"}` (default standard = top-1000); delete only for finished jobs (409 otherwise) |
 | GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&camera=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`no_credentials`/`not_hikvision`/`not_axis`; `camera`: `suggested`/`classified`/`unclassified`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |

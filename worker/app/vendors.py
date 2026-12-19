@@ -68,7 +68,7 @@ def camera_evidence(host: dict, oui_vendor: str | None, oui_class: str | None) -
     for p in host.get("ports", []):
         if p.get("state") != "open":
             continue
-        banner = " ".join(x for x in (p.get("service"), p.get("product"), p.get("version")) if x)
+        banner = " ".join(x for x in (p.get("service"), p.get("product"), p.get("version"), p.get("banner")) if x)
         if banner and _BANNER_RE.search(banner):
             ev.append(f"banner {banner}")
             break  # one naming banner is proof enough

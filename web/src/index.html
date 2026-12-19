@@ -143,6 +143,11 @@
       <h2>New scan</h2>
       <div class="toolbar">
         <input id="scan-target" placeholder="Target CIDR or single IP, e.g. 10.0.0.0/16 or 10.0.5.64">
+        <select id="scan-depth" title="How many ports to check on each host that answers discovery. Standard matches Zenmap's -A (top 1000).">
+          <option value="quick">Quick (top-100 ports)</option>
+          <option value="standard" selected>Standard (top-1000, Zenmap -A)</option>
+          <option value="full">Full (all 65535 ports)</option>
+        </select>
         <button id="scan-start" class="primary">Start scan</button>
       </div>
       <p class="muted">Targets up to /16. The scanner processes one /24 at a time (a /16 = 256 rounds).
@@ -153,7 +158,7 @@
     <section class="card table-wrap">
       <table id="scans-table">
         <thead><tr>
-          <th>#</th><th>Target</th><th>Status</th><th>Progress</th><th>Failed</th><th>Started</th><th>Actions</th>
+          <th>#</th><th>Target</th><th>Depth</th><th>Status</th><th>Progress</th><th>Failed</th><th>Started</th><th>Actions</th>
         </tr></thead>
         <tbody></tbody>
       </table>

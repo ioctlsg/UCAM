@@ -64,6 +64,8 @@ SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.description, a.lat, a.lng, a.is_virtual, a.runs_on_id,
        (SELECT host(h.ip) FROM ip_assets h WHERE h.id = a.runs_on_id) AS runs_on_ip,
        (SELECT count(*) FROM ip_assets v WHERE v.runs_on_id = a.id) AS hosted_count,
+       (SELECT p2.banner FROM asset_ports p2 WHERE p2.asset_id = a.id AND p2.banner IS NOT NULL
+          ORDER BY p2.port LIMIT 1) AS self_identity,
        {HIK_RESOLVED_EXPR} AS hik_candidate,
        (a.camera_vendor IS NULL AND {AUTO_HIK_EXPR}) AS hik_suggested,
        {VIRTUAL_MAC_EXPR} AS virtual_suggested,
@@ -246,7 +248,7 @@ def export_assets(
     rows = query(f"{SELECT_ASSETS} {where} GROUP BY a.id ORDER BY a.ip::inet", params)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "description", "lat", "lng",
+    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "self_identity", "alive", "description", "lat", "lng",
                      "virtual", "runs_on_ip", "camera_suggested", "camera_reason", "camera_vendor", "camera_model", "firmware_version", "firmware_release_date", "serial_number", "hardware_version", "device_type", "syslog_status", "syslog_server", "ntp_status", "ntp_server", "services", "first_seen", "last_seen"])
     for a in rows:
         writer.writerow(
@@ -256,6 +258,7 @@ def export_assets(
                 a["vendor"] or "",
                 a["hostname"] or "",
                 a["os_guess"] or "",
+                a["self_identity"] or "",
                 "yes" if a["alive"] else "no",
                 a["description"] or "",
                 "" if a["lat"] is None else a["lat"],

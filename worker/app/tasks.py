@@ -20,6 +20,9 @@ log = logging.getLogger("ucam.worker")
 
 TASK_NAME = "app.tasks.scan_subnet"
 
+# scan_jobs.depth -> nmap port breadth (see db/init/09-identity.sql)
+DEPTH_PORTS = {"quick": "top-100", "standard": "top-1000", "full": "1-65535"}
+
 
 def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
     conn = get_conn()
@@ -54,16 +57,18 @@ def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
                         continue
                     cur.execute(
                         """
-                        INSERT INTO asset_ports (asset_id, port, protocol, state, service, product, version)
-                        VALUES (%s, %s, %s, 'open', %s, %s, %s)
+                        INSERT INTO asset_ports (asset_id, port, protocol, state, service, product, version, banner)
+                        VALUES (%s, %s, %s, 'open', %s, %s, %s, %s)
                         ON CONFLICT (asset_id, port, protocol) DO UPDATE SET
                             state = 'open',
                             service = COALESCE(EXCLUDED.service, asset_ports.service),
                             product = COALESCE(EXCLUDED.product, asset_ports.product),
                             version = COALESCE(EXCLUDED.version, asset_ports.version),
+                            banner = COALESCE(EXCLUDED.banner, asset_ports.banner),
                             updated_at = now()
                         """,
-                        (asset_id, p["port"], p["protocol"], p.get("service"), p.get("product"), p.get("version")),
+                        (asset_id, p["port"], p["protocol"], p.get("service"), p.get("product"),
+                         p.get("version"), p.get("banner")),
                     )
                 seen += 1
         conn.commit()
@@ -128,14 +133,14 @@ def scan_subnet(self, subnet_task_id: int) -> None:
     if task is None:
         log.warning("Subnet task %s vanished", subnet_task_id)
         return
-    job = query("SELECT id, status FROM scan_jobs WHERE id = %s", (task["job_id"],), one=True)
+    job = query("SELECT id, status, depth FROM scan_jobs WHERE id = %s", (task["job_id"],), one=True)
     if job is None or job["status"] != "running" or task["status"] == "skipped":
         log.info("Subnet task %s no longer runnable (job=%s)", subnet_task_id, job and job["status"])
         return
 
     subnet = str(task["subnet"])
     execute("UPDATE subnet_tasks SET status = 'running', started_at = now() WHERE id = %s", (subnet_task_id,))
-    log.info("Scanning %s (job %s, task %s)", subnet, job["id"], subnet_task_id)
+    log.info("Scanning %s (job %s, task %s, depth %s)", subnet, job["id"], subnet_task_id, job["depth"])
 
     try:
         hosts, reliable = discover(subnet, settings.SCAN_TIMING, settings.PING_TIMEOUT_SECONDS)
@@ -146,7 +151,7 @@ def scan_subnet(self, subnet_task_id: int) -> None:
             for h in version_detect(
                 live_ips,
                 settings.SCAN_TIMING,
-                settings.SCAN_PORTS,
+                DEPTH_PORTS.get(job["depth"] or "standard", settings.SCAN_PORTS),
                 settings.VERSION_BATCH_SIZE,
                 settings.VERSION_TIMEOUT_SECONDS,
                 os_detect=settings.SCAN_OS,

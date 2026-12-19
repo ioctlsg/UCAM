@@ -222,12 +222,12 @@ async function refreshAssets() {
     tbody.innerHTML = data.items
       .map(
         (a) => `<tr>
-        <td class="mono">${a.ip}</td>
+        <td class="mono">${a.ip}${gwHint(a.ip)}</td>
         <td class="mono">${a.mac || ""}</td>
         <td>${a.vendor || ""}</td>
         <td>${a.hostname || ""}</td>
         <td class="mono small">${a.services || ""}</td>
-        <td>${a.os_guess || ""}</td>
+        <td>${identityCell(a)}</td>
         <td>${cameraCellAsset(a)}</td>
         <td>${badge(a.alive, "up", "down")}</td>
         <td>${syslogBadge(a.syslog_status, a.syslog_server)}</td>
@@ -249,6 +249,29 @@ async function refreshAssets() {
 
 /* ---------- site metadata: geo, description, virtual→host chips ---------- */
 const escAttr = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+
+// Identity column: what the device SAYS it is (HTTP title / TLS cert name,
+// harvested by nmap -sC) ranks above what we FINGERPRINTED (-O). A Cisco
+// router's page title out-truths an 84% "Windows" match every time.
+function identityCell(a) {
+  const self = a.self_identity
+    ? `<div class="small strong" title="${escAttr("Self-reported by the service (HTTP title / TLS certificate name) — " + a.self_identity)}">🏷 ${escAttr(a.self_identity)}</div>`
+    : "";
+  const os = a.os_guess
+    ? `<div class="small" title="nmap -O fingerprint; the percentage is nmap's own confidence">🔍 ${escAttr(a.os_guess)}</div>`
+    : "";
+  return self + os;
+}
+
+// Operators know their gateways by address: .1 / .254 are the conventional
+// router slots, and exactly those hosts attract wrong OS fingerprints
+// (firewalls answer probes on everyone's behalf). Suggest-only chip.
+function gwHint(ip) {
+  const last = String(ip).split(".").pop();
+  return last === "1" || last === "254"
+    ? ` <span class="badge na" title="Conventional gateway address for this subnet — OS fingerprints on gateways are frequently wrong (stateful firewalls answer probes on the target's behalf)">gw?</span>`
+    : "";
+}
 
 function siteCell(a) {
   const bits = [];
@@ -492,6 +515,7 @@ async function refreshScans() {
         return `<tr>
         <td>${j.id}</td>
         <td class="mono">${j.target_cidr}</td>
+        <td class="small">${j.depth || "standard"}</td>
         <td>${statusBadge(j.status)}</td>
         <td><div class="bar"><div class="fill" style="width:${pct}%"></div></div>
             <span class="small">${j.completed_subnets}/${j.total_subnets} subnets</span></td>
@@ -523,7 +547,10 @@ function statusBadge(s) {
 $("#scan-start").addEventListener("click", async () => {
   $("#scan-error").textContent = "";
   try {
-    await api("/scans", { method: "POST", body: JSON.stringify({ target: $("#scan-target").value.trim() }) });
+    await api("/scans", {
+      method: "POST",
+      body: JSON.stringify({ target: $("#scan-target").value.trim(), depth: $("#scan-depth").value }),
+    });
     $("#scan-target").value = "";
     refreshScans();
   } catch (err) {

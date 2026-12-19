@@ -14,12 +14,13 @@ recommendations for scanning ACROSS routers/firewalls:
      the target itself: echo-reply, syn-ack, conn-refused (a real RST
      from a closed port), arp-response, timestamp-reply. Reasons like
      admin-prohibited / reset come from middleboxes, not from the host.
-  2. Fast port scan of the discovered hosts (no -sV), then -sV version
-     detection aimed ONLY at the ports that actually answered. Version
+  2. Fast port scan of the discovered hosts (no -sV), then -sV -sC version and
+     identity detection aimed ONLY at the ports that actually answered. Version
      probing a filtered /24 with top-100 is what made jobs run for hours.
 """
 
 import os
+import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
@@ -38,10 +39,12 @@ _RAW_SOCKET_HINTS = (
 )
 
 # TCP SYN-ping ports: everyday infrastructure + the camera estate (RTSP 554,
-# Hikvision 8000, alt-HTTP 8080/8443). A SYN to a CLOSED port also counts as
-# an answer (RST/conn-refused) - the host exists even when everything is
+# Hikvision 8000, alt-HTTP 8080/8443) + the Windows estate (135/139/445 - a
+# workstation that answers nothing else still RSTs on SMB, and a real RST is
+# real proof of life) + 5060 (VoIP gear). A SYN to a CLOSED port also counts
+# as an answer (RST/conn-refused) - the host exists even when everything is
 # filtered - while a silent subnet stays silent under every probe.
-_DISCOVERY_PORTS = "21,22,23,25,53,80,443,554,1723,3389,8000,8080,8443"
+_DISCOVERY_PORTS = "21,22,23,25,53,80,135,139,443,445,554,1723,3389,5060,8000,8080,8443"
 
 # nmap <status reason=...> values that can only be produced by the target
 # itself. Anything else (admin-prohibited, reset, echo from a middlebox...)
@@ -51,9 +54,14 @@ _TRUSTED_UP_REASONS = {
     "echo",
     "syn-ack",
     "conn-refused",
-    "arp-response",
+    "arp-response",  # nmap >= 7.8 spelling
+    "arp-reply",     # older nmap spelling of the same thing
+    "localhost-response",
     "timestamp-reply",
 }
+
+# -sC script output that amounts to "this device says what it is".
+_SSL_CN_RE = re.compile(r"commonName=([^,\s/]+)")
 
 
 def _run(args: list[str], timeout: int) -> ET.Element:
@@ -121,13 +129,31 @@ def _hosts_from_root(
                 best_acc, os_guess = acc, osm.get("name")
         if best_acc >= 0 and os_guess is not None:
             if best_acc >= os_min_accuracy:
-                os_guess = f"{os_guess} ({best_acc}%)" if best_acc < 100 else os_guess
+                # the percentage ALWAYS travels with the guess: an inventory
+                # must never present a fingerprint as a fact
+                os_guess = f"{os_guess} ({best_acc}%)"
             else:
                 os_guess = None
         ports = []
         for port in host.findall("ports/port"):
             state = port.find("state")
             svc = port.find("service")
+            # self-reported identity from -sC script output: the HTTP page
+            # title first (what the device shows its operators), else the
+            # SSL certificate's commonName (what it claims over TLS)
+            banner = None
+            for scr in port.findall("script"):
+                out = (scr.get("output") or "").strip()
+                if not out:
+                    continue
+                sid = scr.get("id") or ""
+                if sid == "http-title" and "non-compliant" not in out:
+                    banner = out[:200]
+                    break
+                if sid == "ssl-cert" and banner is None:
+                    m = _SSL_CN_RE.search(out)
+                    if m:
+                        banner = ("CN=" + m.group(1))[:200]
             ports.append(
                 {
                     "port": int(port.get("portid")),
@@ -136,6 +162,7 @@ def _hosts_from_root(
                     "service": svc.get("name") if svc is not None else None,
                     "product": svc.get("product") if svc is not None else None,
                     "version": svc.get("version") if svc is not None else None,
+                    "banner": banner,
                 }
             )
         if ip:
@@ -186,18 +213,25 @@ def version_detect(
 ) -> list[dict]:
     """Phase 2: port scan the discovered hosts, then version-detect the open ones.
 
-    Fast pass (per batch): top-ports scan without -sV (plus -O stack
-    fingerprinting when raw sockets are available - nmap refuses -O on
-    connect scans). Slow pass: -sV limited to the exact ports that answered,
-    batched per identical open-port set. This is the nmap-recommended
-    order, and the reason filtered subnets no longer take hours.
+    Fast pass (per batch): top-ports scan without -sV (plus -O --osscan-limit
+    fingerprinting when raw sockets are available - nmap refuses -O on connect
+    scans; --osscan-limit makes nmap attempt OS only where at least one open
+    AND one closed port give the probes a real signature, which is nmap's own
+    documented countermeasure against partial-probe garbage like routers
+    matching "Windows Server"). Slow pass: -sV -sC limited to the exact ports
+    that answered - the scripts harvest the device's self-reported identity
+    (http-title, ssl-cert CN), which beats any fingerprint for network gear.
+    This is the nmap-recommended order, and the reason filtered subnets no
+    longer take hours.
+
+    ports_spec: "top-<N>" for ranked ports or an explicit nmap range ("1-65535").
 
     Returns one dict per host with open ports merged in.
     """
     results: list[dict] = []
     port_args = ["--top-ports", ports_spec.split("-", 1)[1]] if ports_spec.startswith("top-") else ["-p", ports_spec]
     scan_args = [] if raw_ok else ["-sT"]
-    os_args = ["-O"] if os_detect and raw_ok else []
+    os_args = ["-O", "--osscan-limit"] if os_detect and raw_ok else []
     for i in range(0, len(ips), batch_size):
         batch = ips[i : i + batch_size]
         root = _run(["-Pn", "-T" + timing, *port_args, *scan_args, *os_args, *batch], timeout)
@@ -216,7 +250,7 @@ def version_detect(
             for j in range(0, len(group), batch_size):
                 chunk = group[j : j + batch_size]
                 vroot = _run(
-                    ["-Pn", "-n", "-sV", "-T" + timing, "-p", probe, *[h["ip"] for h in chunk]],
+                    ["-Pn", "-n", "-sV", "-sC", "-T" + timing, "-p", probe, *[h["ip"] for h in chunk]],
                     timeout,
                 )
                 for vh in _hosts_from_root(vroot):
@@ -227,7 +261,7 @@ def version_detect(
                     for p in target["ports"]:
                         src = vsvc.get((p["port"], p["protocol"]))
                         if src:
-                            for key in ("service", "product", "version"):
+                            for key in ("service", "product", "version", "banner"):
                                 if src.get(key):
                                     p[key] = src[key]
                     if vh.get("mac") and not target.get("mac"):

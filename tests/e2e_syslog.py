@@ -681,6 +681,58 @@ def main():
     check("silent range reports NO hosts (no middlebox ghosts)",
           ehosts["total"] == 0, json.dumps([a["ip"] for a in ehosts["items"]]))
 
+    # --- scan depth + self-reported identity (Zenmap -A parity) -------------
+    code, _ = api("POST", "/scans", tok, expect=(422,),
+                  json={"target": "192.168.222.4", "depth": "sideways"})
+    check("invalid scan depth refused (422)", code == 422)
+    code, q = api("POST", "/scans", tok, json={"target": "192.168.222.4", "depth": "quick"})
+    check("depth accepted and echoed", code == 200 and q.get("depth") == "quick", json.dumps(q))
+    _, qrow0 = api("GET", f"/scans/{q['id']}", tok)
+    check("depth stored on the job", qrow0["depth"] == "quick")
+    qd = wait_for(lambda: next((j for j in api("GET", "/scans", tok)[1]["items"]
+                                if j["id"] == q["id"]
+                                and j["status"] in ("completed", "failed", "cancelled")), None),
+                  timeout=240)
+    check("quick-depth scan completes", qd and qd["status"] == "completed", json.dumps(qd or q))
+    # default depth is standard (Zenmap parity) on plain requests
+    code, sd = api("POST", "/scans", tok, json={"target": "192.168.222.4/32"})
+    check("depth defaults to standard", code == 200 and sd.get("depth") == "standard", json.dumps(sd))
+    api("POST", f"/scans/{sd['id']}/cancel", tok)
+    # parser honesty checks through the real worker module (synthetic XML -
+    # the mocks serve ISAPI, so http-title cannot be proven end-to-end):
+    # 84% OS match must be DROPPED, 95% kept WITH its percentage, http-title
+    # and ssl-cert CN harvested as self-reported identity, and a banner-only
+    # Hikvision title must drive the camera evidence engine.
+    unit2 = sh(["docker", "exec", "ucam-worker-1", "python", "-c", """
+from xml.etree import ElementTree as ET
+from app.nmap_runner import _hosts_from_root
+from app.vendors import camera_evidence
+x = ET.fromstring('<nmaprun>'
+ '<host><status state="up" reason="arp-response"/><address addr="10.0.0.1" addrtype="ipv4"/>'
+ '<os><osmatch name="Windows Server 2012" accuracy="84"/></os>'
+ '<ports>'
+ '<port protocol="tcp" portid="80"><state state="open"/><service name="http"/>'
+ '<script id="http-title" output="Hikvision DS-2CD2T42"/></port>'
+ '<port protocol="tcp" portid="443"><state state="open"/><service name="http"/>'
+ '<script id="ssl-cert" output="Subject: commonName=cam.local, state=CA"/></port>'
+ '</ports></host>'
+ '<host><status state="up" reason="arp-response"/><address addr="10.0.0.2" addrtype="ipv4"/>'
+ '<os><osmatch name="Linux 3.10" accuracy="95"/></os></host>'
+ '</nmaprun>')
+hs = {h['ip']: h for h in _hosts_from_root(x, os_min_accuracy=90)}
+print('os84=' + str(hs['10.0.0.1']['os_guess']))
+print('os95=' + str(hs['10.0.0.2']['os_guess']))
+print('title=' + str(hs['10.0.0.1']['ports'][0]['banner']))
+print('cn=' + str(hs['10.0.0.1']['ports'][1]['banner']))
+print(camera_evidence({'mac': None, 'ports': [{'port': 80, 'state': 'open', 'banner': 'Hikvision DS-2CD2T42'}]}, None, None))
+"""])
+    got2 = unit2.stdout.strip().splitlines()
+    want2 = ["os84=None", "os95=Linux 3.10 (95%)", "title=Hikvision DS-2CD2T42",
+             "cn=CN=cam.local", "(True,"]
+    check("identity parser: <90% OS dropped, >=90% keeps %, title+CN harvested, banner suggests camera",
+          len(got2) >= 5 and all(g.startswith(w) for g, w in zip(got2[-5:], want2)),
+          " | ".join(got2))
+
     # --- camera suggestion: scan correlates OUI + ports + banners ----------
     # The evidence ENGINE (OUI class, RTSP/554, 37777, supporting 8000,
     # banners) is unit-checked through the worker below; here we prove the
@@ -713,9 +765,11 @@ def main():
           all(a["camera_vendor"] is None for a in unclass["items"]))
     r = requests.get(BASE + "/assets/export?subnet=" + subnet,
                      headers={"Authorization": "Bearer " + tok}, timeout=30)
-    check("CSV export carries camera_suggested + camera_reason",
+    check("CSV export carries camera_suggested + camera_reason + self_identity",
           "camera_suggested" in r.text and "camera_reason" in r.text
+          and "self_identity" in r.text
           and "Hangzhou Hikvision Digital Technology" in r.text)
+    check("self-reported identity exposed on the asset API", "self_identity" in c2b)
     # evidence engine through the real worker module: OUI-camera, RTSP/554,
     # Dahua 37777, Hik-8000 supporting-only, banner match, plain nginx
     unit = sh(["docker", "exec", "ucam-worker-1", "python", "-c",
