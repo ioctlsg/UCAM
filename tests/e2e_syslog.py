@@ -733,6 +733,46 @@ print(camera_evidence({'mac': None, 'ports': [{'port': 80, 'state': 'open', 'ban
           len(got2) >= 5 and all(g.startswith(w) for g, w in zip(got2[-5:], want2)),
           " | ".join(got2))
 
+    # --- scan telemetry + timeout resilience --------------------------------
+    # every finished /24-or-smaller task must carry its where/why/how-long
+    _, qdet = api("GET", f"/scans/{q['id']}", tok)
+    tq = qdet["subnets"][0]
+    check("subnet task reports phase done + duration", tq["phase"] == "done" and tq["duration_s"] is not None,
+          json.dumps({k: tq.get(k) for k in ("phase", "duration_s", "live_hosts")}))
+    check("subnet task stats expose scan mode + depth",
+          bool(tq["stats"]) and "mode" in tq["stats"] and "depth" in tq["stats"], json.dumps(tq["stats"]))
+    # timeout discipline proven through the real worker module with a stub that
+    # ALWAYS times out on 10.9.9.9: the split-retry must isolate the stubborn
+    # address (skip it, not the batch) and still deliver the good host; and a
+    # pure discovery timeout must surface as a TIMEOUT-classified error.
+    unit3 = sh(["docker", "exec", "ucam-worker-1", "python", "-c", f"""
+import app.nmap_runner as n
+orig = n._run
+def fake(args, timeout, phase="scan"):
+    if any(a == "10.9.9.9" for a in args):
+        raise n.ScanTimeout("TIMEOUT (stub)")
+    return orig(args, timeout, phase)
+n._run = fake
+res, stats = n.version_detect(["10.9.9.9", "{cams['cam1']}"], "4", "top-20", 25, 120)
+print("found=" + ",".join(sorted(h["ip"] for h in res)))
+print("skipped=" + str(stats.get("skipped_hosts")))
+def boom(args, timeout, phase="scan"):
+    raise n.ScanTimeout("TIMEOUT (host discovery, limit 1s)")
+n._run = boom
+try:
+    n.discover("10.9.9.0/24", "4", 1)
+    print("discover=no-raise")
+except n.ScanTimeout as e:
+    print("discover=" + str(str(e).startswith("TIMEOUT")))
+"""])
+    got3 = unit3.stdout.strip().splitlines()
+    check("stub timeout: stubborn host SKIPPED, good host still delivered",
+          any(cams["cam1"] in ln for ln in got3 if ln.startswith("found="))
+          and any("10.9.9.9" in ln for ln in got3 if ln.startswith("skipped=")),
+          " | ".join(got3))
+    check("discovery timeout surfaces as TIMEOUT-classified error",
+          any(ln == "discover=True" for ln in got3), " | ".join(got3))
+
     # --- camera suggestion: scan correlates OUI + ports + banners ----------
     # The evidence ENGINE (OUI class, RTSP/554, 37777, supporting 8000,
     # banners) is unit-checked through the worker below; here we prove the

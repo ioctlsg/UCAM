@@ -60,13 +60,13 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-ucam}:${POSTGRES_PASSWORD:-change-me-strong-password}@db:5432/${POSTGRES_DB:-ucam}
       REDIS_URL: redis://redis:6379/0
-      SCAN_TIMING: ${SCAN_TIMING:-3}
-      SCAN_PORTS: ${SCAN_PORTS:-top-100}
+      SCAN_TIMING: ${SCAN_TIMING:-4}
+      SCAN_PORTS: ${SCAN_PORTS:-top-1000}
       PING_TIMEOUT_SECONDS: ${PING_TIMEOUT_SECONDS:-600}
-      VERSION_TIMEOUT_SECONDS: ${VERSION_TIMEOUT_SECONDS:-1200}
+      VERSION_TIMEOUT_SECONDS: ${VERSION_TIMEOUT_SECONDS:-1800}
       VERSION_BATCH_SIZE: ${VERSION_BATCH_SIZE:-25}
       SCAN_OS: ${SCAN_OS:-true}
-      OS_MIN_ACCURACY: ${OS_MIN_ACCURACY:-70}
+      OS_MIN_ACCURACY: ${OS_MIN_ACCURACY:-90}
       # Same vault key as the api: the worker decrypts a camera's row at task pickup
       VAULT_KEY: ${VAULT_KEY:-}
     depends_on:

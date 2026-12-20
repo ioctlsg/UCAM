@@ -540,7 +540,7 @@ async function refreshScans() {
 }
 
 function statusBadge(s) {
-  const cls = { completed: "ok", running: "run", pending: "run", failed: "off", cancelled: "off" }[s] || "";
+  const cls = { completed: "ok", done: "ok", running: "run", pending: "run", failed: "off", cancelled: "off", skipped: "na" }[s] || "";
   return `<span class="badge ${cls}">${s}</span>`;
 }
 
@@ -574,13 +574,44 @@ window.deleteScan = async (id) => {
   refreshScans();
 };
 
+let detailJob = null;
 window.showSubnets = async (id) => {
+  detailJob = id;
   const job = await api(`/scans/${id}`);
-  $("#detail-title").textContent = `— job #${id} (${job.target_cidr})`;
-  $("#subnet-list").innerHTML = job.subnets
-    .map((t) => `<span class="chip ${t.status}" title="${t.error || ""}">${t.subnet}${t.live_hosts != null ? " · " + t.live_hosts : ""}</span>`)
+  const done = job.subnets.filter((t) => t.status === "done").length;
+  const live = job.subnets.reduce((n, t) => n + (t.live_hosts || 0), 0);
+  $("#detail-title").textContent =
+    `— job #${id} (${job.target_cidr}, ${job.depth || "standard"} depth) · ` +
+    `${done}/${job.subnets.length} subnets · ${live} live hosts`;
+  const fmtDur = (s) => (s == null ? "" : s < 60 ? s + "s" : Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0"));
+  const rows = job.subnets
+    .slice(0, 60)
+    .map((t) => {
+      const s = t.stats || {};
+      const dropped = Object.entries(s.dropped_by_trust_filter || {}).map(([r, n]) => `${n}× ${r}`).join(", ");
+      return `<tr>
+        <td class="mono">${t.subnet}</td>
+        <td>${statusBadge(t.status)}</td>
+        <td class="small">${t.status === "done" ? "" : t.phase || ""}</td>
+        <td class="small">${fmtDur(t.duration_s)}</td>
+        <td>${t.live_hosts ?? ""}</td>
+        <td class="small" title="${escAttr("How the scanner probed: raw = ARP+SYN+ICMP (full power); connect = TCP fallback (Docker without raw sockets — slower, coarser)")}">${s.mode ? (s.mode.startsWith("raw") ? "raw" : "connect") : ""}</td>
+        <td class="small" title="${escAttr(dropped ? "nmap called these UP, but only a middlebox could explain it (answered on someone else's behalf) — ignored as ghosts" : "No middlebox-answered hosts: every UP was attested by the target itself")}">${dropped || ""}</td>
+        <td class="small">${t.error ? `<span style="color:#e5484d" title="${escAttr(t.error)}">${escAttr((t.error.startsWith("TIMEOUT") ? "⏱ " : "") + t.error.slice(0, 120))}</span>` : ""}</td>
+      </tr>`;
+    })
     .join("");
+  const more = job.subnets.length > 60 ? `<p class="muted small">… ${job.subnets.length - 60} more subnets not listed.</p>` : "";
+  $("#subnet-list").innerHTML =
+    `<table><thead><tr><th>Subnet</th><th>Status</th><th>Phase</th><th>Duration</th>` +
+    `<th>Live</th><th>Mode</th><th title="Hosts nmap marked up on a middlebox's answer and we ignored">Ghosts ignored</th>` +
+    `<th>Error / hint</th></tr></thead><tbody>${rows}</tbody></table>${more}`;
   $("#scan-detail").classList.remove("hidden");
+  if (["running", "pending"].includes(job.status)) {
+    setTimeout(() => {
+      if (detailJob === id && !$("#scan-detail").classList.contains("hidden")) showSubnets(id);
+    }, 5000);
+  }
 };
 
 /* ---------- syslog gate + Hikvision audit/apply ---------- */

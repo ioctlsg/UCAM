@@ -78,7 +78,8 @@ def get_scan(job_id: int, principal: dict = Depends(require_scope("read"))):
     if not job:
         raise HTTPException(status_code=404, detail="Scan not found")
     job["subnets"] = query(
-        "SELECT id, subnet::text AS subnet, status, live_hosts, error, started_at, finished_at"
+        "SELECT id, subnet::text AS subnet, status, phase, live_hosts, error, stats,"
+        " started_at, finished_at, EXTRACT(EPOCH FROM (finished_at - started_at))::int AS duration_s"
         " FROM subnet_tasks WHERE job_id = %s ORDER BY subnet",
         (job_id,),
     )

@@ -5,6 +5,7 @@ enqueues its successor after finishing, so the scanner never handles more
 than one /24 at a time even for a /16 job (256 chained tasks).
 """
 
+import json
 import logging
 
 from celery.signals import worker_ready
@@ -43,8 +44,8 @@ def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
                         hostname = COALESCE(EXCLUDED.hostname, ip_assets.hostname),
                         os_guess = COALESCE(EXCLUDED.os_guess, ip_assets.os_guess),
                         last_job_id = EXCLUDED.last_job_id,
-                        camera_suggested = EXCLUDED.camera_suggested,
-                        camera_suggested_reason = EXCLUDED.camera_suggested_reason
+                        camera_suggested = COALESCE(EXCLUDED.camera_suggested, ip_assets.camera_suggested),
+                        camera_suggested_reason = COALESCE(EXCLUDED.camera_suggested_reason, ip_assets.camera_suggested_reason)
                     RETURNING id
                     """,
                     (h["ip"], h.get("mac"), h.get("oui_vendor"), h.get("hostname"),
@@ -142,27 +143,40 @@ def scan_subnet(self, subnet_task_id: int) -> None:
     execute("UPDATE subnet_tasks SET status = 'running', started_at = now() WHERE id = %s", (subnet_task_id,))
     log.info("Scanning %s (job %s, task %s, depth %s)", subnet, job["id"], subnet_task_id, job["depth"])
 
+    stats: dict = {}
     try:
-        hosts, reliable = discover(subnet, settings.SCAN_TIMING, settings.PING_TIMEOUT_SECONDS)
+        execute("UPDATE subnet_tasks SET phase = 'discovering' WHERE id = %s", (subnet_task_id,))
+        hosts, reliable, disc_stats = discover(subnet, settings.SCAN_TIMING, settings.PING_TIMEOUT_SECONDS)
         by_ip = {h["ip"]: h for h in hosts}
+        stats = {**disc_stats, "depth": DEPTH_PORTS.get(job["depth"] or "standard", settings.SCAN_PORTS)}
+
+        # Persist discovery winners NOW: if the port phase later dies, the
+        # inventory still gained "these hosts exist and are alive" from a
+        # trustworthy sweep instead of losing everything.
+        _upsert_assets(job["id"], [dict(h, ports=[]) for h in hosts])
 
         live_ips = sorted(by_ip)
+        port_stats: dict = {}
         if live_ips:
-            for h in version_detect(
+            execute("UPDATE subnet_tasks SET phase = 'port_scan', stats = %s::jsonb WHERE id = %s",
+                    (json.dumps(stats), subnet_task_id))
+            vhosts, port_stats = version_detect(
                 live_ips,
                 settings.SCAN_TIMING,
-                DEPTH_PORTS.get(job["depth"] or "standard", settings.SCAN_PORTS),
+                stats["depth"],
                 settings.VERSION_BATCH_SIZE,
                 settings.VERSION_TIMEOUT_SECONDS,
                 os_detect=settings.SCAN_OS,
                 raw_ok=reliable,
                 os_min_accuracy=settings.OS_MIN_ACCURACY,
-            ):
+            )
+            for h in vhosts:
                 merged = by_ip.setdefault(h["ip"], {**h, "ports": []})
                 merged["ports"] = h["ports"]  # version-detect results win
                 for key in ("mac", "hostname", "os_guess"):
                     if h.get(key) and not merged.get(key):
                         merged[key] = h[key]
+        stats.update({k: v for k, v in port_stats.items() if k != "ports"})
 
         final_hosts = list(by_ip.values())
 
@@ -186,16 +200,21 @@ def scan_subnet(self, subnet_task_id: int) -> None:
             _mark_unseen_dead(subnet, [h["ip"] for h in final_hosts])
 
         execute(
-            "UPDATE subnet_tasks SET status = 'done', live_hosts = %s, finished_at = now() WHERE id = %s",
-            (len(final_hosts), subnet_task_id),
+            "UPDATE subnet_tasks SET status = 'done', phase = 'done', live_hosts = %s,"
+            " stats = %s::jsonb, finished_at = now() WHERE id = %s",
+            (len(final_hosts), json.dumps(stats), subnet_task_id),
         )
-        log.info("Scanned %s: %d live hosts", subnet, len(final_hosts))
+        log.info("Scanned %s: %d live hosts (stats %s)", subnet, len(final_hosts), json.dumps(stats)[:300])
     except Exception as exc:
         log.exception("Scan of %s failed", subnet)
+        msg = str(exc)[:1800]
+        if msg.startswith("TIMEOUT"):
+            msg += " — the network is slower than this phase's budget: try Quick depth, or raise PING_TIMEOUT_SECONDS / VERSION_TIMEOUT_SECONDS in the worker's environment."
         try:
             execute(
-                "UPDATE subnet_tasks SET status = 'failed', error = %s, finished_at = now() WHERE id = %s",
-                (str(exc)[:2000], subnet_task_id),
+                "UPDATE subnet_tasks SET status = 'failed', error = %s, stats = %s::jsonb,"
+                " finished_at = now() WHERE id = %s",
+                (msg[:2000], json.dumps(stats), subnet_task_id),
             )
         except Exception:
             log.exception("Could not mark task %s failed", subnet_task_id)

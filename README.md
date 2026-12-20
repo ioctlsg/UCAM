@@ -122,6 +122,20 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
   used to inherit bogus "Windows Server" matches from partial probe data; `--osscan-limit` plus
   the confidence gate ended that. `.1`/`.254` rows get a display-only `gw?` chip — gateway
   addresses are exactly where fingerprints lie most often.
+- **Scan telemetry**: every subnet task records its phase (`discovering → port_scan → done`),
+  wall-clock per phase, discovery **mode** (`raw (ARP+SYN+ICMP)` vs `tcp-connect fallback` —
+  the difference Docker Desktop makes, finally visible), and **ghost accounting**: hosts nmap
+  called UP on a middlebox's answer that the trust filter ignored (`dropped_by_trust_filter`).
+  The Details modal shows it as a table per /24 and auto-refreshes while running.
+- **Timeout discipline**: nmap runs under internal patience caps (`--max-rtt-timeout`,
+  `--max-retries`, `--host-timeout`) sized below the worker's hard subprocess budget, so it
+  skips an unanswerable host instead of being killed with the whole /24's results lost. If a
+  batch still overruns it is retried with recursively halved batches; a host that times out
+  even alone lands in `stats.skipped_hosts` — a partial scan, never a failed one. Discovery
+  hosts are persisted before port detection starts, so a slow port phase costs detail, not data.
+  Genuine overruns surface as `⏱ TIMEOUT (phase, limit)` in the Error column with a hint.
+  Knobs (worker env): `PING_TIMEOUT_SECONDS` (600), `VERSION_TIMEOUT_SECONDS` (1800),
+  `VERSION_BATCH_SIZE` (25), `SCAN_TIMING` (4), `SCAN_PORTS` (top-1000 fallback).
 - Searchable, sortable (numeric IP order), subnet-grouped inventory; CSV export of the filtered view.
 
 **Inventory hygiene (new):**
@@ -313,7 +327,7 @@ All endpoints under `/api`; `Authorization: Bearer <jwt>` (login) or `Bearer uca
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/auth/login` | Get JWT |
-| POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` · DELETE `/api/scans/{id}` | Discovery jobs; `{"target": ..., "depth": "quick"|"standard"|"full"}` (default standard = top-1000); delete only for finished jobs (409 otherwise) |
+| POST | `/api/scans` · GET `/api/scans[/{id}]` · POST `/api/scans/{id}/cancel` · DELETE `/api/scans/{id}` | Discovery jobs; `{"target": ..., "depth": "quick"|"standard"|"full"}` (default standard = top-1000); job detail includes per-/24 phase, duration and scan telemetry (mode, ghost counts, skipped hosts); delete only for finished jobs (409 otherwise) |
 | GET | `/api/assets?q=&alive=&syslog=&ntp=&subnet=&camera=&sort=&dir=` | Inventory search (`syslog`/`ntp`: `none`/`configured`/`would_change`/`needs_review`/`failed`/`no_credentials`/`not_hikvision`/`not_axis`; `camera`: `suggested`/`classified`/`unclassified`) |
 | GET | `/api/assets/subnets` · `/api/assets/export` | Subnet rollup (incl. syslog-configured count) / CSV export |
 | GET | `/api/assets/vendors` | Camera-vendor registry driving the classification dropdown (`engine: null` = planned) |
