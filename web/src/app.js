@@ -592,7 +592,7 @@ window.showSubnets = async (id) => {
       return `<tr>
         <td class="mono">${t.subnet}</td>
         <td>${statusBadge(t.status)}</td>
-        <td class="small">${t.status === "done" ? "" : t.phase || ""}</td>
+        <td class="small">${t.status === "done" ? "" : (t.phase || "") + (s.hosts_ported != null && s.hosts_to_port ? ` ${s.hosts_ported}/${s.hosts_to_port}` : "")}</td>
         <td class="small">${fmtDur(t.duration_s)}</td>
         <td>${t.live_hosts ?? ""}</td>
         <td class="small" title="${escAttr("How the scanner probed: raw = ARP+SYN+ICMP (full power); connect = TCP fallback (Docker without raw sockets — slower, coarser)")}">${s.mode ? (s.mode.startsWith("raw") ? "raw" : "connect") : ""}</td>

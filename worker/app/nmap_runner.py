@@ -65,9 +65,14 @@ _DISCOVERY_PORTS = "21,22,23,25,53,80,135,139,443,445,554,1723,3389,5060,8000,80
 # nmap-internal patience, sized to ALWAYS finish inside the worker's
 # subprocess cap. Without these, one drop-all-firewall host per batch was
 # enough to push nmap past the cap; the kill then lost the whole /24.
+# NOTE: deliberately NO --min-parallelism here. An experiment on a dense
+# estate /24 forced 128 concurrent probes: Docker Desktop's NAT dropped the
+# burst and the sweep found 4 of 159 live hosts in 8 seconds. Honesty beats
+# speed - we only cap patience (rtt/retries/host-timeout), never pacing.
 _DISCOVERY_BUDGET = ["--min-rtt-timeout", "100ms", "--max-rtt-timeout", "1s",
                      "--max-retries", "2", "--host-timeout", "45s"]
-_PORT_BUDGET = ["--max-rtt-timeout", "2s", "--max-retries", "2", "--host-timeout", "180s"]
+_PORT_BUDGET = ["--min-rtt-timeout", "100ms", "--max-rtt-timeout", "1s",
+                "--max-retries", "1", "--host-timeout", "120s"]
 
 # nmap <status reason=...> values that can only be produced by the target
 # itself. Anything else (admin-prohibited, reset, echo from a middlebox...)
@@ -298,6 +303,7 @@ def version_detect(
     os_detect: bool = False,
     raw_ok: bool = True,
     os_min_accuracy: int = 0,
+    on_progress=None,
 ) -> tuple[list[dict], dict]:
     """Phase 2: port scan the discovered hosts, then version-detect the open ones.
 
@@ -327,6 +333,7 @@ def version_detect(
     skipped: list[str] = []
     results: list[dict] = []
     version_batches = 0
+    ported = 0  # hosts whose port scan has finished (progress signal)
 
     for i in range(0, len(ips), batch_size):
         batch = ips[i : i + batch_size]
@@ -340,16 +347,21 @@ def version_detect(
             return _hosts_from_root(root, os_min_accuracy)
 
         results.extend(batch_results := _batch_resilient(batch, fast, len(batch), skipped))
+        ported += len(batch)
+        if on_progress:
+            on_progress(ported, len(ips))
 
         # -sV only where it can pay off: hosts with at least one open port.
-        # Hosts sharing an open-port set share one version scan.
+        # Hosts sharing an open-port set share one version scan. The probe
+        # list is capped at 24 ports per group: -sV is probe-heavy and the
+        # first ports carry nearly all the identity signal.
         by_ports: dict[tuple, list[dict]] = {}
         for h in batch_results:
             open_ports = tuple(sorted({p["port"] for p in h["ports"] if p["state"] == "open"}))
             if open_ports:
                 by_ports.setdefault(open_ports, []).append(h)
         for open_ports, group in by_ports.items():
-            probe = ",".join(str(p) for p in open_ports[:64])
+            probe = ",".join(str(p) for p in open_ports[:24])
             for j in range(0, len(group), batch_size):
                 chunk = group[j : j + batch_size]
                 by_ip = {h["ip"]: h for h in chunk}

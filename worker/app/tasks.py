@@ -164,11 +164,17 @@ def scan_subnet(self, subnet_task_id: int) -> None:
                 live_ips,
                 settings.SCAN_TIMING,
                 stats["depth"],
-                settings.VERSION_BATCH_SIZE,
+                # full 16-bit sweeps only scale per-host: 4 hosts per nmap
+                # call keeps each call inside its budget on dense subnets
+                4 if stats["depth"] == "1-65535" else settings.VERSION_BATCH_SIZE,
                 settings.VERSION_TIMEOUT_SECONDS,
                 os_detect=settings.SCAN_OS,
                 raw_ok=reliable,
                 os_min_accuracy=settings.OS_MIN_ACCURACY,
+                on_progress=lambda done, total: execute(
+                    "UPDATE subnet_tasks SET stats = stats || %s::jsonb WHERE id = %s",
+                    (json.dumps({"hosts_ported": done, "hosts_to_port": total}), subnet_task_id),
+                ),
             )
             for h in vhosts:
                 merged = by_ip.setdefault(h["ip"], {**h, "ports": []})
@@ -176,6 +182,7 @@ def scan_subnet(self, subnet_task_id: int) -> None:
                 for key in ("mac", "hostname", "os_guess"):
                     if h.get(key) and not merged.get(key):
                         merged[key] = h[key]
+            stats["hosts_ported"] = len(live_ips)
         stats.update({k: v for k, v in port_stats.items() if k != "ports"})
 
         final_hosts = list(by_ip.values())
@@ -207,8 +214,18 @@ def scan_subnet(self, subnet_task_id: int) -> None:
         log.info("Scanned %s: %d live hosts (stats %s)", subnet, len(final_hosts), json.dumps(stats)[:300])
     except Exception as exc:
         log.exception("Scan of %s failed", subnet)
-        msg = str(exc)[:1800]
-        if msg.startswith("TIMEOUT"):
+        from celery.exceptions import SoftTimeLimitExceeded
+
+        if isinstance(exc, SoftTimeLimitExceeded):
+            # The worker's overall budget for this /24 ran out: that is NOT
+            # a silent death any more - hosts found by discovery are already
+            # in the inventory, and we finalize so the chain continues.
+            msg = ("TIMEOUT (worker budget 4h): this /24 outlived the whole task; "
+                   "hosts found by discovery were kept. Use Quick depth for dense "
+                   "or heavily filtered subnets, or Standard on smaller ranges.")
+        else:
+            msg = str(exc)[:1800]
+        if msg.startswith("TIMEOUT") and "Quick depth" not in msg:
             msg += " — the network is slower than this phase's budget: try Quick depth, or raise PING_TIMEOUT_SECONDS / VERSION_TIMEOUT_SECONDS in the worker's environment."
         try:
             execute(

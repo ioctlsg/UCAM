@@ -13,6 +13,11 @@ app = Celery(
 app.conf.update(
     task_acks_late=True,               # re-deliver a /24 task if the worker dies mid-scan
     worker_prefetch_multiplier=1,      # never hold more than one /24 in flight
+    # SOFT limit first: the task gets a catchable exception ~10 min before
+    # the hard kill, so it can save telemetry, keep discovered hosts and let
+    # the /24 chain continue. The hard kill alone used to strand the task in
+    # 'running' with the job frozen.
+    task_soft_time_limit=int(4 * 3600 * 0.75),
     task_time_limit=4 * 3600,
     # A /24 scan with -sV runs far past Redis' 1-hour default visibility
     # timeout; the broker then re-queues the still-running task and every

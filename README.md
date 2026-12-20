@@ -116,6 +116,9 @@ re-locks when its server, port or enforced timezone changes or after `NTP_VERIFY
   Only hosts that answered discovery are port-scanned; then `-sV -sC` version+identity detection
   fires at **only the ports that actually answered** (+ `-O --osscan-limit` where raw sockets work).
   Version-probing a filtered /24 is what made jobs run for hours.
+  **Measured on a real dense estate /24** (127 live hosts via Docker NAT):
+  Quick ≈ 3 min · Standard ≈ 17 min · Full = hours (it auto-scans 4 hosts per call).
+  Expect days for /16 + Standard - that is the honest cost of not guessing.
 - **Identity honesty**: the identity column shows 🏷 what the device *says it is* (HTTP page title,
   TLS certificate name — from `-sC`) above 🔍 what we *fingerprinted* (`-O`), and an OS guess is
   only stored at **≥90% nmap confidence**, always with its percentage. Single-open-port routers

@@ -739,8 +739,9 @@ print(camera_evidence({'mac': None, 'ports': [{'port': 80, 'state': 'open', 'ban
     tq = qdet["subnets"][0]
     check("subnet task reports phase done + duration", tq["phase"] == "done" and tq["duration_s"] is not None,
           json.dumps({k: tq.get(k) for k in ("phase", "duration_s", "live_hosts")}))
-    check("subnet task stats expose scan mode + depth",
-          bool(tq["stats"]) and "mode" in tq["stats"] and "depth" in tq["stats"], json.dumps(tq["stats"]))
+    check("subnet task stats expose scan mode + depth + port progress",
+          bool(tq["stats"]) and "mode" in tq["stats"] and "depth" in tq["stats"]
+          and tq["stats"].get("hosts_ported", 0) >= 1, json.dumps(tq["stats"]))
     # timeout discipline proven through the real worker module with a stub that
     # ALWAYS times out on 10.9.9.9: the split-retry must isolate the stubborn
     # address (skip it, not the batch) and still deliver the good host; and a
